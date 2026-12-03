@@ -1111,10 +1111,48 @@ if ss -Hltn "sport = :${PROXY_PORT}" 2>/dev/null | grep -q .; then
 	fi
 fi
 
+# cert_seconds_left and cert_renew_seconds_left derive the renewal point from
+# the certificate's own lifetime, as certbot does: half of a lifetime shorter
+# than ten days (the six-day IP certificates) and two thirds otherwise. A fixed
+# 24 hours would report a healthy short-lived certificate as broken, and it
+# would only notice a failed renewal when it is nearly too late.
+cert_seconds_left() {
+	local end epoch now
+	end="$(openssl x509 -in "${TLS_CERT}" -noout -enddate 2>/dev/null | cut -d= -f2)"
+	[[ -n "${end}" ]] || return 1
+	epoch="$(date -d "${end}" +%s 2>/dev/null)" || return 1
+	now="$(date +%s)"
+	printf '%s' $((epoch - now))
+}
+
+cert_renew_seconds_left() {
+	local start end start_epoch end_epoch lifetime
+	start="$(openssl x509 -in "${TLS_CERT}" -noout -startdate 2>/dev/null | cut -d= -f2)"
+	end="$(openssl x509 -in "${TLS_CERT}" -noout -enddate 2>/dev/null | cut -d= -f2)"
+	[[ -n "${start}" && -n "${end}" ]] || return 1
+	start_epoch="$(date -d "${start}" +%s 2>/dev/null)" || return 1
+	end_epoch="$(date -d "${end}" +%s 2>/dev/null)" || return 1
+	lifetime=$((end_epoch - start_epoch))
+	((lifetime > 0)) || return 1
+	if ((lifetime < 864000)); then
+		printf '%s' $((lifetime / 2))
+	else
+		printf '%s' $((lifetime / 3))
+	fi
+}
+
 if [[ -r "${TLS_CERT}" ]]; then
 	not_after="$(openssl x509 -in "${TLS_CERT}" -noout -enddate | cut -d= -f2)"
 	note "certificate expires ${not_after}"
-	if openssl x509 -in "${TLS_CERT}" -noout -checkend 86400 >/dev/null 2>&1; then
+	cert_secs="$(cert_seconds_left || true)"
+	cert_renew_secs="$(cert_renew_seconds_left || true)"
+	if [[ "${cert_secs}" =~ ^-?[0-9]+$ ]] && [[ "${cert_renew_secs}" =~ ^-?[0-9]+$ ]]; then
+		if ((cert_secs < cert_renew_secs + 86400)); then
+			fail "automatic renewal was due $(((cert_renew_secs + 86400 - cert_secs) / 3600)) hours ago; the certificate expires in $((cert_secs / 86400)) days"
+		else
+			pass "certificate is valid for $((cert_secs / 86400)) more days (renewal is due with $((cert_renew_secs / 3600)) hours left)"
+		fi
+	elif openssl x509 -in "${TLS_CERT}" -noout -checkend 86400 >/dev/null 2>&1; then
 		pass "certificate is valid for at least another 24 hours"
 	else
 		fail "certificate expires within 24 hours; renewal is not keeping up"

@@ -87,6 +87,21 @@ The current release schedules `OnCalendar=*-*-* 00,06,12,18:00:00` with
 execution exists; `cert status` and `diagnostics` report a timer that has none.
 A certificate that is never renewed expires and every client rejects it.
 
+### A certificate with a few days left
+
+An IP address certificate (and any certificate requested with the `shortlived`
+profile) is valid for only 160 hours, so `cert status` always shows a few days
+remaining. That is the profile, not a renewal problem. The `Lifetime` line shows
+the lifetime the certificate was issued with: a jump from 160 hours to 90 days
+means the certificate was replaced by one from the default profile.
+
+Certbot replaces a certificate when half of a lifetime shorter than ten days is
+left (about 3 days 8 hours for the 160-hour profile) and when two thirds of a
+longer one is left. `cert status`, `diagnostics` and `verify.sh` use that same
+point, and only report a certificate as not being renewed once automatic renewal
+is a day overdue, which on a short-lived certificate still leaves about two days
+to act.
+
 ### Certificate exists but clients reject it
 
 ```bash

@@ -2049,6 +2049,45 @@ cert_covers() { # cert_covers NAME FILE
 	[[ "${out}" == *' does match certificate' ]]
 }
 
+# cert_seconds_left prints the number of seconds until the installed
+# certificate expires, or nothing when it cannot be read.
+cert_seconds_left() {
+	local cert="${TLS_DIR}/fullchain.pem" end epoch now
+	[[ -r "${cert}" ]] || return 1
+	end="$(openssl x509 -in "${cert}" -noout -enddate 2>/dev/null | cut -d= -f2)"
+	[[ -n "${end}" ]] || return 1
+	epoch="$(date -d "${end}" +%s 2>/dev/null)" || return 1
+	now="$(date +%s)"
+	printf '%s' $((epoch - now))
+}
+
+# cert_lifetime_seconds prints the installed certificate's lifetime, the time
+# between notBefore and notAfter.
+cert_lifetime_seconds() {
+	local cert="${TLS_DIR}/fullchain.pem" start end start_epoch end_epoch
+	[[ -r "${cert}" ]] || return 1
+	start="$(openssl x509 -in "${cert}" -noout -startdate 2>/dev/null | cut -d= -f2)"
+	end="$(openssl x509 -in "${cert}" -noout -enddate 2>/dev/null | cut -d= -f2)"
+	[[ -n "${start}" && -n "${end}" ]] || return 1
+	start_epoch="$(date -d "${start}" +%s 2>/dev/null)" || return 1
+	end_epoch="$(date -d "${end}" +%s 2>/dev/null)" || return 1
+	((end_epoch > start_epoch)) || return 1
+	printf '%s' $((end_epoch - start_epoch))
+}
+
+# cert_renew_seconds_left prints how many seconds remain when automatic
+# renewal becomes due: certbot uses half of a lifetime shorter than ten days
+# (the six-day IP certificates) and two thirds otherwise.
+cert_renew_seconds_left() {
+	local lifetime
+	lifetime="$(cert_lifetime_seconds)" || return 1
+	if ((lifetime < 864000)); then
+		printf '%s' $((lifetime / 2))
+	else
+		printf '%s' $((lifetime / 3))
+	fi
+}
+
 certificate_is_current() {
 	local cert="${TLS_DIR}/fullchain.pem"
 	[[ -r "${cert}" ]] || return 1
@@ -2057,9 +2096,14 @@ certificate_is_current() {
 	else
 		cert_covers "${PUBLIC_IP}" "${cert}" || return 1
 	fi
-	# Renew with less than three days left. IP certificates live 160 hours, so
-	# the renewal timer replaces them around half-life.
-	openssl x509 -in "${cert}" -noout -checkend 259200 >/dev/null 2>&1
+	# Reuse it until automatic renewal is due, which certbot derives from the
+	# certificate: half of a lifetime shorter than ten days (the six-day IP
+	# certificates) and two thirds otherwise. A fixed three days would replace
+	# a healthy six-day certificate, and it would not match what certbot does.
+	local seconds renew_left
+	seconds="$(cert_seconds_left)" || return 1
+	renew_left="$(cert_renew_seconds_left)" || return 1
+	((seconds > renew_left))
 }
 
 # certificate_is_staging reports whether the installed certificate came from the

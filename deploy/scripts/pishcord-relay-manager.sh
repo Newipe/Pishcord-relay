@@ -160,14 +160,60 @@ cert_field() { # cert_field <openssl option>
 	openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout "$@" 2>/dev/null || true
 }
 
-cert_days_left() {
+# cert_seconds_left prints the number of seconds until the installed
+# certificate expires, or nothing when it cannot be read.
+cert_seconds_left() {
 	[[ -r "${TLS_DIR}/fullchain.pem" ]] || return 1
 	local end epoch now
 	end="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2)"
 	[[ -n "${end}" ]] || return 1
 	epoch="$(date -d "${end}" +%s 2>/dev/null)" || return 1
 	now="$(date +%s)"
-	printf '%s' $(((epoch - now) / 86400))
+	printf '%s' $((epoch - now))
+}
+
+# cert_lifetime_seconds prints the installed certificate's lifetime, the time
+# between notBefore and notAfter. IP certificates use Let's Encrypt's
+# shortlived profile and live 160 hours; 90-day certificates live 90 days.
+cert_lifetime_seconds() {
+	[[ -r "${TLS_DIR}/fullchain.pem" ]] || return 1
+	local start end start_epoch end_epoch
+	start="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -startdate 2>/dev/null | cut -d= -f2)"
+	end="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2)"
+	[[ -n "${start}" && -n "${end}" ]] || return 1
+	start_epoch="$(date -d "${start}" +%s 2>/dev/null)" || return 1
+	end_epoch="$(date -d "${end}" +%s 2>/dev/null)" || return 1
+	((end_epoch > start_epoch)) || return 1
+	printf '%s' $((end_epoch - start_epoch))
+}
+
+# cert_renew_seconds_left prints how many seconds remain when automatic
+# renewal becomes due. Certbot renews a certificate at half of its lifetime
+# when that lifetime is shorter than ten days, and at two thirds otherwise
+# (renewal.py), so the point is derived from the certificate. Requiring a
+# fixed number of days would always be due for a six-day IP certificate: bound
+# to look broken, and bound to ask for a replacement certbot is not ready to
+# make.
+cert_renew_seconds_left() {
+	local lifetime
+	lifetime="$(cert_lifetime_seconds)" || return 1
+	if ((lifetime < 864000)); then
+		printf '%s' $((lifetime / 2))
+	else
+		printf '%s' $((lifetime / 3))
+	fi
+}
+
+# CERT_RENEWAL_GRACE is how long certbot may keep retrying after the renewal
+# point before the certificate is reported as broken. The timer runs four times
+# a day, so a day covers four failed attempts and still leaves two days to act
+# on a six-day certificate.
+CERT_RENEWAL_GRACE=86400
+
+cert_days_left() {
+	local seconds
+	seconds="$(cert_seconds_left)" || return 1
+	printf '%s' $((seconds / 86400))
 }
 
 # cert_covers NAME FILE succeeds when FILE's certificate is issued for NAME.
@@ -262,7 +308,7 @@ renew_timer_repair() {
 # one of the checks fails, so a certificate that cannot be renewed is reported
 # instead of only showing that certbot once worked.
 cert_health() {
-	local problems=0 problem result days installed issued served want cb
+	local problems=0 problem result seconds renew_left overdue installed issued served want cb
 	if problem="$(renew_timer_problem)"; then
 		bad "${problem}"
 		dim "Reschedule it with repair; an active timer with no next run never renews."
@@ -291,16 +337,21 @@ cert_health() {
 		esac
 	fi
 
-	days="$(cert_days_left || echo "")"
-	if [[ "${days}" =~ ^-?[0-9]+$ ]]; then
-		if ((days < 0)); then
-			bad "the certificate expired ${days#-} days ago"
+	seconds="$(cert_seconds_left || echo "")"
+	renew_left="$(cert_renew_seconds_left || echo "")"
+	if [[ "${seconds}" =~ ^-?[0-9]+$ ]]; then
+		if ((seconds < 0)); then
+			bad "the certificate expired $((-seconds / 86400)) days ago"
 			problems=$((problems + 1))
-		elif ((days < 14)); then
-			bad "the certificate expires in ${days} days; renewal is not keeping up"
+		elif [[ "${renew_left}" =~ ^-?[0-9]+$ ]] &&
+			((seconds < renew_left + CERT_RENEWAL_GRACE)); then
+			overdue=$((renew_left + CERT_RENEWAL_GRACE - seconds))
+			bad "the certificate expires in $((seconds / 86400)) days, but automatic renewal was due $((overdue / 86400)) days $(((overdue % 86400) / 3600)) hours ago; renewal is not keeping up"
 			problems=$((problems + 1))
+		elif [[ "${renew_left}" =~ ^-?[0-9]+$ ]]; then
+			ok "certificate valid for $((seconds / 86400)) more days; automatic renewal is due with $((renew_left / 3600)) hours left"
 		else
-			ok "certificate valid for ${days} more days"
+			ok "certificate valid for $((seconds / 86400)) more days"
 		fi
 	fi
 
@@ -958,6 +1009,9 @@ cert_status() {
 	printf '  %-20s %s\n' "Valid from" "$(cert_field -startdate | cut -d= -f2)"
 	printf '  %-20s %s\n' "Valid until" "$(cert_field -enddate | cut -d= -f2)"
 	printf '  %-20s %s\n' "Days remaining" "${days}"
+	if lifetime="$(cert_lifetime_seconds)"; then
+		printf '  %-20s %s days %s hours\n' "Lifetime" $((lifetime / 86400)) $(((lifetime % 86400) / 3600))
+	fi
 	printf '  %-20s %s\n' "Names" "$(cert_field -ext subjectAltName | tail -n +2 | tr -d ' ')"
 	say ""
 	dim "Automatic renewal:"

@@ -6,7 +6,8 @@
 # (as after a reboot or a restart), a timer after a successful and after a
 # failed renewal check, a disabled timer, the absolute certbot path, certificate
 # deployment (successful, mismatched key, wrong name, both listeners reloaded),
-# and the management console's certificate health and repair commands.
+# the management console's certificate health and repair commands, and a
+# short-lived certificate that is only due for renewal at half of its lifetime.
 #
 # Runs in a temporary directory without root: systemctl is a fake that keeps its
 # state in files and the systemd unit directory is redirected. Only the
@@ -121,6 +122,19 @@ esac
 exit 0
 FAKE
 chmod +x "${FAKEBIN}/systemctl"
+
+# date is faked as well, so the certificate health tests can move "now" without
+# waiting: a bare "+%s" is answered, every other call reaches the real date.
+REAL_DATE="$(command -v date)"
+sed "s|@DATE@|${REAL_DATE}|" >"${FAKEBIN}/date" <<'FAKEDATE'
+#!/bin/sh
+if [ -n "${FAKE_NOW:-}" ] && [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
+	printf '%s\n' "${FAKE_NOW}"
+	exit 0
+fi
+exec "@DATE@" "$@"
+FAKEDATE
+chmod +x "${FAKEBIN}/date"
 
 reset_state() {
 	rm -rf -- "${SYSTEMD_DIR}" "${STATE}"
@@ -316,6 +330,49 @@ if certificate_is_current; then printf "CURRENT\n"; fi')"
 	else
 		bad "certificate name coverage: ${out}"
 	fi
+fi
+
+# --- 10c. a short-lived certificate renews at half of its lifetime ----------
+# IP address certificates use the shortlived profile and live 160 hours. Certbot
+# replaces one when half of that lifetime is left, so a fixed number of days
+# would report every healthy certificate as broken the whole time.
+if command -v openssl >/dev/null 2>&1; then
+	SHORT_TLS="${TMP}/etc/tls"
+	openssl req -x509 -newkey rsa:2048 -nodes -days 6 -subj "/CN=203.0.113.10" \
+		-addext "subjectAltName=IP:203.0.113.10" \
+		-keyout "${SHORT_TLS}/privkey.pem" -out "${SHORT_TLS}/fullchain.pem" >/dev/null 2>&1
+	printf '[Timer]\nOnCalendar=*-*-* 00,06,12,18:00:00\nPersistent=true\n' >"${SYSTEMD_DIR}/${TIMER}"
+	: >"${STATE}/enabled"
+	: >"${STATE}/active"
+	: >"${STATE}/healthy"
+	now="$(date +%s)"
+	out="$(run_manager 'cert_health || true' FAKE_NOW=$((now + 86400)))"
+	if grep -q 'certificate valid for 5 more days' <<<"${out}" &&
+		! grep -q 'not keeping up' <<<"${out}"; then
+		ok "a six-day certificate with five days left is healthy; renewal is due at half-life"
+	else
+		bad "short-lived certificate at five days: ${out}"
+	fi
+	out="$(run_manager 'cert_health || true' FAKE_NOW=$((now + 388800)))"
+	if grep -q 'automatic renewal was due' <<<"${out}" &&
+		grep -q 'not keeping up' <<<"${out}"; then
+		ok "a six-day certificate past half-life without renewal is reported"
+	else
+		bad "short-lived certificate past its renewal point: ${out}"
+	fi
+	# A 90-day certificate keeps the wider margin it had before.
+	openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=203.0.113.10" \
+		-addext "subjectAltName=IP:203.0.113.10" \
+		-keyout "${SHORT_TLS}/privkey.pem" -out "${SHORT_TLS}/fullchain.pem" >/dev/null 2>&1
+	out="$(run_manager 'cert_health || true' FAKE_NOW=$((now + 1296000)))"
+	if grep -q 'certificate valid for 15 more days' <<<"${out}" &&
+		! grep -q 'not keeping up' <<<"${out}"; then
+		ok "a 30-day certificate with fifteen days left is healthy"
+	else
+		bad "long-lived certificate at fifteen days: ${out}"
+	fi
+else
+	skip "short-lived certificate health test needs openssl"
 fi
 
 # --- 11. certificate deployment --------------------------------------------
