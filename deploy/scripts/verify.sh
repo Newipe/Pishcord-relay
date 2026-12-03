@@ -67,6 +67,29 @@ warn() {
 }
 note() { printf '        %s\n' "$*"; }
 
+# renew_next_elapse prints the next execution systemd scheduled for a timer,
+# or nothing when none is scheduled (NextElapseUSecMonotonic=infinity). A timer
+# that is only "active" may have no future execution at all.
+renew_next_elapse() {
+	local unit="$1" realtime monotonic listed
+	realtime="$(systemctl show -p NextElapseUSecRealtime --value "${unit}" 2>/dev/null || true)"
+	monotonic="$(systemctl show -p NextElapseUSecMonotonic --value "${unit}" 2>/dev/null || true)"
+	case "${realtime}" in
+	"" | n/a | 0) ;;
+	*) printf '%s' "${realtime}"; return 0 ;;
+	esac
+	case "${monotonic}" in
+	"" | n/a | 0 | infinity) ;;
+	*) printf '%s' "${monotonic}"; return 0 ;;
+	esac
+	listed="$(systemctl list-timers --all "${unit}" --no-pager 2>/dev/null | awk 'NR==2{print $1}')"
+	case "${listed}" in
+	"" | - | n/a) return 1 ;;
+	esac
+	printf '%s' "${listed}"
+	return 0
+}
+
 cfg() { sed -n "s/^$1=//p" "${CONFIG}" 2>/dev/null | tail -1; }
 
 [[ -r "${CONFIG}" ]] || {
@@ -1103,13 +1126,38 @@ fi
 if [[ "${SKIP_UNITS}" == "1" ]]; then
 	skip "renewal timer checks disabled"
 else
+	RENEW_UNIT="pishcord-relay-certbot-renew.timer"
 	for state in enabled active; do
-		if systemctl is-${state} --quiet pishcord-relay-certbot-renew.timer 2>/dev/null; then
-			pass "pishcord-relay-certbot-renew.timer is ${state}"
+		if systemctl is-${state} --quiet "${RENEW_UNIT}" 2>/dev/null; then
+			pass "${RENEW_UNIT} is ${state}"
 		else
-			fail "pishcord-relay-certbot-renew.timer is not ${state}"
+			fail "${RENEW_UNIT} is not ${state}"
 		fi
 	done
+
+	# Being enabled and active is not enough: with OnBootSec=/OnUnitActiveSec=
+	# the timer stays "active (elapsed)" after a restart and never runs again,
+	# so check that systemd really scheduled a future execution.
+	RENEW_NEXT="$(renew_next_elapse "${RENEW_UNIT}" || true)"
+	if [[ -n "${RENEW_NEXT}" ]]; then
+		pass "${RENEW_UNIT} has a scheduled execution (${RENEW_NEXT})"
+	else
+		RENEW_SUB="$(systemctl show -p SubState --value "${RENEW_UNIT}" 2>/dev/null || true)"
+		fail "${RENEW_UNIT} is active (${RENEW_SUB:-unknown}) but has no future execution, so automatic renewal has stopped; run 'sudo pishcord-relay repair' or re-run the installer"
+	fi
+
+	# The installed unit must carry a calendar schedule. A unit with only
+	# OnBootSec=/OnUnitActiveSec= (an earlier release) stops running for good as
+	# soon as it is restarted, and no state check can see that.
+	RENEW_FILE="/etc/systemd/system/${RENEW_UNIT}"
+	if [[ -r "${RENEW_FILE}" ]]; then
+		if grep -qE '^[[:space:]]*OnCalendar[[:space:]]*=' "${RENEW_FILE}" &&
+			! grep -qE '^[[:space:]]*On(UnitActive|Boot|Startup|Active)Sec[[:space:]]*=' "${RENEW_FILE}"; then
+			pass "the installed renewal timer uses a calendar schedule"
+		else
+			fail "the installed renewal timer uses a monotonic schedule, which stops after a restart; re-run the installer"
+		fi
+	fi
 fi
 
 CERTBOT_BIN="${PISHCORD_RELAY_CERTBOT:-}"

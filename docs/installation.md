@@ -164,7 +164,7 @@ defaults.
 | Users | Creates `pishcord-relay` and `turnserver` system users |
 | Binaries | Downloads the release archive for this architecture, verifies it against `checksums.txt`, and installs `/usr/local/bin/pishcord-relayd` (server) and `/usr/local/bin/pishcord-relay` (management console); no compiler is installed |
 | Files | Writes `/etc/pishcord-relay/*`, the `pishcord-relay-manager` alias, `/usr/local/bin/pishcord-relay-tls-deploy`, `/usr/local/lib/pishcord-relay/*` |
-| Units | Installs and enables `pishcord-relay-api`, `pishcord-relay-squid`, `pishcord-relay-coturn`, `pishcord-relay-tc` (bandwidth shaping) and the renewal timer every 6 h |
+| Units | Installs and enables `pishcord-relay-api`, `pishcord-relay-squid`, `pishcord-relay-coturn`, `pishcord-relay-tc` (bandwidth shaping) and the renewal timer four times a day (00, 06, 12 and 18 UTC with a random delay of up to 30 minutes, `Persistent=true` so a run missed while the host was down is caught up) |
 | Firewall | Opens the relay ports in `ufw` or `firewalld` if one is active, including the selected API port; removes an obsolete API port rule from a previous run, never resets unrelated rules, and warns if SSH is not allowed |
 | Certificates | Requests one certificate for the domain or address, installs it into `/etc/pishcord-relay/tls` through a deploy hook |
 | Policy | Validates the bundled destination policy and generates the Squid ACLs |

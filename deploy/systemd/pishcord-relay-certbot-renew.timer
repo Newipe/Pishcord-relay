@@ -2,9 +2,14 @@
 Description=Periodically renew the Pishcord Relay IP certificate
 Documentation=https://github.com/Newipe/Pishcord-relay
 
+# A calendar schedule is used on purpose. OnBootSec=/OnUnitActiveSec= only give
+# systemd a monotonic deadline, and after the timer is restarted (an upgrade, a
+# daemon-reload, a manual start) there is no anchor left: the timer stays
+# "active (elapsed)" with NextElapseUSecMonotonic=infinity and never runs again.
+# A calendar schedule is recomputed from the clock every time the timer starts,
+# and Persistent=true replays a run that was missed while the host was down.
 [Timer]
-OnBootSec=5min
-OnUnitActiveSec=6h
+OnCalendar=*-*-* 00,06,12,18:00:00
 RandomizedDelaySec=30min
 Persistent=true
 Unit=pishcord-relay-certbot-renew.service

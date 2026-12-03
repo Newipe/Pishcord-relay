@@ -87,6 +87,9 @@ TC_MAX_CLIENTS=512
 PERF_KEYS=(PROXY_UPLOAD_LIMIT_MBIT PROXY_DOWNLOAD_LIMIT_MBIT TURN_UPLOAD_LIMIT_MBIT TURN_DOWNLOAD_LIMIT_MBIT PER_IP_RATE_PER_MINUTE PER_IP_BURST GLOBAL_RATE_PER_MINUTE GLOBAL_BURST TC_REFRESH_SECONDS TC_MAX_CLIENTS)
 declare -A PERF_EXPLICIT=()
 SHAPING_RC=0
+# Set when automatic renewal could not be scheduled; the final report then
+# fails instead of reporting a working installation.
+RENEWAL_RC=0
 
 READ_TIMEOUT="10 minutes"
 CLIENT_LIFETIME="4 hours"
@@ -2033,13 +2036,26 @@ stop_acme_bootstrap() {
 	fi
 }
 
+# cert_covers NAME FILE succeeds when FILE's certificate is issued for NAME.
+# openssl x509 -checkhost/-checkip exit 0 even when the name does NOT match
+# (OpenSSL 3.0), so the printed verdict, not the exit status, is checked.
+cert_covers() { # cert_covers NAME FILE
+	local name="$1" file="$2" out
+	if [[ "${name}" =~ ^[0-9.]+$ ]]; then
+		out="$(openssl x509 -in "${file}" -noout -checkip "${name}" 2>/dev/null || true)"
+	else
+		out="$(openssl x509 -in "${file}" -noout -checkhost "${name}" 2>/dev/null || true)"
+	fi
+	[[ "${out}" == *' does match certificate' ]]
+}
+
 certificate_is_current() {
 	local cert="${TLS_DIR}/fullchain.pem"
 	[[ -r "${cert}" ]] || return 1
 	if [[ "${MODE}" == "domain" ]]; then
-		openssl x509 -in "${cert}" -noout -checkhost "${DOMAIN}" >/dev/null 2>&1 || return 1
+		cert_covers "${DOMAIN}" "${cert}" || return 1
 	else
-		openssl x509 -in "${cert}" -noout -checkip "${PUBLIC_IP}" >/dev/null 2>&1 || return 1
+		cert_covers "${PUBLIC_IP}" "${cert}" || return 1
 	fi
 	# Renew with less than three days left. IP certificates live 160 hours, so
 	# the renewal timer replaces them around half-life.
@@ -2054,6 +2070,61 @@ certificate_is_staging() {
 	local cert="${TLS_DIR}/fullchain.pem"
 	[[ -r "${cert}" ]] || return 1
 	openssl x509 -in "${cert}" -noout -issuer 2>/dev/null | grep -qiE 'staging|fake|pretend'
+}
+
+# renew_timer_next_elapse prints the next execution systemd has scheduled for
+# the renewal timer and returns 0, or prints nothing and returns 1 when none is
+# scheduled. A calendar timer reports NextElapseUSecRealtime and "-" in the timer
+# table when nothing is armed, so the monotonic value (infinity) is only a
+# fallback for a unit left behind by an earlier release.
+renew_timer_next_elapse() {
+	local unit="${1:-${RENEW_TIMER}}" realtime monotonic listed
+	realtime="$(systemctl show -p NextElapseUSecRealtime --value "${unit}" 2>/dev/null || true)"
+	monotonic="$(systemctl show -p NextElapseUSecMonotonic --value "${unit}" 2>/dev/null || true)"
+	case "${realtime}" in
+	"" | n/a | 0) ;;
+	*) printf '%s' "${realtime}"; return 0 ;;
+	esac
+	case "${monotonic}" in
+	"" | n/a | 0 | infinity) ;;
+	*) printf '%s' "${monotonic}"; return 0 ;;
+	esac
+	# Older systemd versions do not report these properties; the timer table
+	# prints the same value, and "-" means nothing is scheduled.
+	listed="$(systemctl list-timers --all "${unit}" --no-pager 2>/dev/null | awk 'NR==2{print $1}')"
+	case "${listed}" in
+	"" | - | n/a) return 1 ;;
+	esac
+	printf '%s' "${listed}"
+	return 0
+}
+
+# renew_timer_problem prints why the renewal timer cannot be trusted to run
+# again and returns 0; it prints nothing and returns 1 when an execution is
+# scheduled. Being enabled and active is not enough: a timer scheduled with
+# OnBootSec=/OnUnitActiveSec= stays "active (elapsed)" with no next execution
+# after it is restarted, while is-enabled and is-active both look healthy.
+renew_timer_problem() {
+	local unit="${1:-${RENEW_TIMER}}" state sub
+	if ! systemctl cat "${unit}" >/dev/null 2>&1; then
+		printf 'the renewal timer %s is not installed' "${unit}"
+		return 0
+	fi
+	if ! systemctl is-enabled --quiet "${unit}" >/dev/null 2>&1; then
+		printf 'the renewal timer %s is not enabled' "${unit}"
+		return 0
+	fi
+	state="$(systemctl is-active "${unit}" 2>/dev/null || true)"
+	if [[ "${state}" != "active" ]]; then
+		printf 'the renewal timer %s is not running (%s)' "${unit}" "${state:-unknown}"
+		return 0
+	fi
+	sub="$(systemctl show -p SubState --value "${unit}" 2>/dev/null || true)"
+	if ! renew_timer_next_elapse "${unit}" >/dev/null; then
+		printf 'the renewal timer %s is active (%s) but no execution is scheduled' "${unit}" "${sub:-unknown}"
+		return 0
+	fi
+	return 1
 }
 
 obtain_certificate() {
@@ -2113,10 +2184,10 @@ obtain_certificate() {
 
 	[[ -r "${TLS_DIR}/fullchain.pem" ]] || die "the deploy hook did not install the certificate into ${TLS_DIR}"
 	if [[ "${MODE}" == "domain" ]]; then
-		openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -checkhost "${DOMAIN}" >/dev/null ||
+		cert_covers "${DOMAIN}" "${TLS_DIR}/fullchain.pem" ||
 			die "the issued certificate does not cover ${DOMAIN}"
 	else
-		openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -checkip "${PUBLIC_IP}" >/dev/null ||
+		cert_covers "${PUBLIC_IP}" "${TLS_DIR}/fullchain.pem" ||
 			die "the issued certificate does not include ${PUBLIC_IP} as an IP Subject Alternative Name"
 	fi
 	info "certificate installed for ${PUBLIC_HOST}"
@@ -2126,18 +2197,55 @@ obtain_certificate() {
 	fi
 }
 
+# install_renewal writes the renewal service and the calendar-based timer, then
+# proves systemd scheduled a future execution. An earlier release used
+# OnBootSec= + OnUnitActiveSec=: that timer stops scheduling as soon as it is
+# restarted (or when the service has not run since the timer started), stays
+# "active (elapsed)" forever, and both is-enabled and is-active still look
+# healthy, so an enabled timer is never treated as a working one.
 install_renewal() {
+	local next="" problem="" attempt
 	sed -e "s|@CERTBOT@|${CERTBOT}|g" \
 		"${REPO_DIR}/deploy/systemd/pishcord-relay-certbot-renew.service" >"/etc/systemd/system/${RENEW_SERVICE}"
 	install -m 0644 "${REPO_DIR}/deploy/systemd/pishcord-relay-certbot-renew.timer" "/etc/systemd/system/${RENEW_TIMER}"
 	systemctl daemon-reload
-	systemctl enable --now "${RENEW_TIMER}" >/dev/null
-	info "renewal timer enabled: ${RENEW_TIMER} (every 6h; certbot decides if a renewal is due)"
+	if ! systemctl enable "${RENEW_TIMER}" >/dev/null 2>&1; then
+		warn "could not enable ${RENEW_TIMER}"
+		RENEWAL_RC=1
+		step_failed
+		return 1
+	fi
+	# Restart instead of trusting the current state: a freshly started calendar
+	# timer always computes a new execution, while an already enabled and active
+	# timer keeps whatever (possibly broken) schedule it has.
+	systemctl restart "${RENEW_TIMER}" >/dev/null 2>&1 || true
+	for attempt in 1 2 3 4 5; do
+		if ! renew_timer_problem; then
+			break
+		fi
+		if ((attempt == 1 || attempt == 3)); then
+			systemctl restart "${RENEW_TIMER}" >/dev/null 2>&1 || true
+		fi
+		sleep 1
+	done
+	if problem="$(renew_timer_problem)"; then
+		warn "${problem}"
+		info "certbot will not run again, so the certificate will expire"
+		info "fix it with: systemctl daemon-reload && systemctl restart ${RENEW_TIMER}"
+		info "or re-run this installer; Diagnostics reports the same problem"
+		RENEWAL_RC=1
+		step_failed
+		return 1
+	fi
+	next="$(renew_timer_next_elapse || true)"
+	ok "renewal timer scheduled: ${RENEW_TIMER} (next run ${next:-unknown})"
+	info "certbot runs four times a day and decides whether a renewal is due"
 	if [[ "${MODE}" == "ip" ]]; then
 		info "IP certificates are only valid for 160 hours, so renewal must keep working: it is tested at the end of this install"
 	fi
 	# The renewal dry-run needs port 80 served by the real service, so it runs
 	# in verify.sh after the services are up.
+	return 0
 }
 
 # --- Firewall ---------------------------------------------------------------
@@ -2391,7 +2499,7 @@ run_verification() {
 }
 
 print_report() { # print_report VERIFY_RC
-	local verify_rc="${1:-0}" cert_end="" cert_not_before="" cert_subject="" heading="installation complete"
+	local verify_rc="${1:-0}" cert_end="" cert_not_before="" cert_subject="" renew_next="" heading="installation complete"
 	if [[ -r "${TLS_DIR}/fullchain.pem" ]]; then
 		cert_end="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -enddate | cut -d= -f2)"
 		cert_not_before="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -startdate | cut -d= -f2)"
@@ -2399,6 +2507,7 @@ print_report() { # print_report VERIFY_RC
 	fi
 
 	[[ "${verify_rc}" -ne 0 ]] && heading="installed, but one or more checks failed (see above)"
+	renew_next="$(renew_timer_next_elapse 2>/dev/null || true)"
 
 	cat <<EOF
 
@@ -2429,7 +2538,8 @@ API limits           ${PER_IP_RATE_PER_MINUTE}/minute per client IP, burst ${PER
 TLS certificate      ${TLS_DIR}/fullchain.pem
                      ${cert_subject:-SAN unavailable}
                      valid ${cert_not_before:-?} to ${cert_end:-?}
-Renewal              ${RENEW_TIMER}, every 6h (certbot decides)
+Renewal              ${RENEW_TIMER}, four times a day (certbot decides)
+                     next run ${renew_next:-unknown}
                      deploy hook ${HOOK}
 
 Firewall ports       80/tcp, ${PROXY_PORT}/tcp, ${API_PORT}/tcp,
@@ -2521,7 +2631,7 @@ main() {
 	apply_policy
 
 	step_msg "Configuring automatic renewal"
-	install_renewal
+	install_renewal || true
 
 	step_msg "Starting services"
 	start_services
@@ -2537,6 +2647,8 @@ main() {
 		run_verification || verify_rc=1
 	fi
 	((SHAPING_RC == 0)) || verify_rc=1
+	((RENEWAL_RC == 0)) || verify_rc=1
+	((RENEWAL_RC == 0)) || verify_rc=1
 	((verify_rc == 0)) || step_failed
 
 	write_install_info
