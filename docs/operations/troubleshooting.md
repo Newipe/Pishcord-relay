@@ -59,6 +59,34 @@ The existing certificate is never deleted on failure; it keeps being served.
 - Use `--staging` for testing so you never consume production limits.
 - Details: <https://letsencrypt.org/docs/rate-limits/>
 
+### Automatic renewal stopped running
+
+The renewal timer is enabled and reports `active`, but `systemctl show` says
+`SubState=elapsed`, `NextElapseUSecRealtime=` is empty,
+`NextElapseUSecMonotonic=infinity`, and the certificate is running out.
+
+```bash
+systemctl list-timers --all pishcord-relay-certbot-renew.timer
+systemctl show -p ActiveState -p SubState -p NextElapseUSecRealtime \
+  -p NextElapseUSecMonotonic pishcord-relay-certbot-renew.timer
+sudo pishcord-relay cert status
+sudo pishcord-relay repair
+```
+
+An earlier release scheduled the timer with `OnBootSec=5min` and
+`OnUnitActiveSec=6h`. Those are monotonic deadlines: after the timer is
+restarted (an upgrade, a `daemon-reload` plus start, or a manual start) systemd
+has no anchor to compute the next execution from, so it stays `active
+(elapsed)` with nothing scheduled, while `is-enabled` and `is-active` both look
+healthy. `Persistent=true` does not help there; it only replays missed
+`OnCalendar=` runs.
+
+The current release schedules `OnCalendar=*-*-* 00,06,12,18:00:00` with
+`RandomizedDelaySec=30min` and `Persistent=true`. Re-running the installer or
+`repair` rewrites the unit, restarts the timer and verifies that a future
+execution exists; `cert status` and `diagnostics` report a timer that has none.
+A certificate that is never renewed expires and every client rejects it.
+
 ### Certificate exists but clients reject it
 
 ```bash
