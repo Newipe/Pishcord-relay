@@ -40,6 +40,8 @@ API_UNIT="pishcord-relay-api.service"
 SQUID_UNIT="pishcord-relay-squid.service"
 COTURN_UNIT="pishcord-relay-coturn.service"
 RENEW_TIMER="pishcord-relay-certbot-renew.timer"
+RENEW_SERVICE="pishcord-relay-certbot-renew.service"
+LE_LIVE_DIR="/etc/letsencrypt/live/${CERT_NAME}"
 UNITS=("${API_UNIT}" "${SQUID_UNIT}" "${COTURN_UNIT}")
 REPO_SLUG="Newipe/Pishcord-relay"
 TC_SCRIPT="${PISHCORD_RELAY_TC:-${LIB_DIR}/pishcord-relay-tc}"
@@ -168,6 +170,174 @@ cert_days_left() {
 	printf '%s' $(((epoch - now) / 86400))
 }
 
+# cert_covers NAME FILE succeeds when FILE's certificate is issued for NAME.
+# openssl x509 -checkhost/-checkip exit 0 even when the name does NOT match
+# (OpenSSL 3.0), so the printed verdict, not the exit status, is checked.
+cert_covers() { # cert_covers NAME FILE
+	local name="$1" file="$2" out
+	if [[ "${name}" =~ ^[0-9.]+$ ]]; then
+		out="$(openssl x509 -in "${file}" -noout -checkip "${name}" 2>/dev/null || true)"
+	else
+		out="$(openssl x509 -in "${file}" -noout -checkhost "${name}" 2>/dev/null || true)"
+	fi
+	[[ "${out}" == *' does match certificate' ]]
+}
+
+# cert_serial prints the serial number of a certificate, or nothing when the
+# file is unreadable.
+cert_serial() {
+	openssl x509 -in "$1" -noout -serial 2>/dev/null | sed 's/^serial=//'
+}
+
+# renew_timer_next_elapse prints the next execution systemd scheduled for the
+# renewal timer, or nothing when none is scheduled.
+renew_timer_next_elapse() {
+	local unit="${1:-${RENEW_TIMER}}" realtime monotonic listed
+	realtime="$(systemctl show -p NextElapseUSecRealtime --value "${unit}" 2>/dev/null || true)"
+	monotonic="$(systemctl show -p NextElapseUSecMonotonic --value "${unit}" 2>/dev/null || true)"
+	case "${realtime}" in
+	"" | n/a | 0) ;;
+	*) printf '%s' "${realtime}"; return 0 ;;
+	esac
+	case "${monotonic}" in
+	"" | n/a | 0 | infinity) ;;
+	*) printf '%s' "${monotonic}"; return 0 ;;
+	esac
+	listed="$(systemctl list-timers --all "${unit}" --no-pager 2>/dev/null | awk 'NR==2{print $1}')"
+	case "${listed}" in
+	"" | - | n/a) return 1 ;;
+	esac
+	printf '%s' "${listed}"
+	return 0
+}
+
+# renew_timer_problem prints why the renewal timer cannot be trusted to run
+# again and returns 0; it prints nothing and returns 1 when an execution is
+# scheduled. An enabled, active timer can still be "elapsed" with no future
+# execution after a restart, which stops automatic renewal silently.
+renew_timer_problem() {
+	local unit="${1:-${RENEW_TIMER}}" state sub
+	if ! systemctl cat "${unit}" >/dev/null 2>&1; then
+		printf 'the renewal timer %s is not installed' "${unit}"
+		return 0
+	fi
+	if ! systemctl is-enabled --quiet "${unit}" >/dev/null 2>&1; then
+		printf 'the renewal timer %s is not enabled' "${unit}"
+		return 0
+	fi
+	state="$(systemctl is-active "${unit}" 2>/dev/null || true)"
+	if [[ "${state}" != "active" ]]; then
+		printf 'the renewal timer %s is not running (%s)' "${unit}" "${state:-unknown}"
+		return 0
+	fi
+	sub="$(systemctl show -p SubState --value "${unit}" 2>/dev/null || true)"
+	if ! renew_timer_next_elapse "${unit}" >/dev/null; then
+		printf 'the renewal timer %s is active (%s) but no execution is scheduled' "${unit}" "${sub:-unknown}"
+		return 0
+	fi
+	return 1
+}
+
+# renew_timer_repair reschedules the renewal timer when it will not run again.
+renew_timer_repair() {
+	local problem
+	if ! problem="$(renew_timer_problem)"; then
+		ok "renewal timer scheduled; next run $(renew_timer_next_elapse || echo unknown)"
+		return 0
+	fi
+	info "${problem}"
+	systemctl daemon-reload >/dev/null 2>&1 || true
+	systemctl enable "${RENEW_TIMER}" >/dev/null 2>&1 || true
+	systemctl restart "${RENEW_TIMER}" >/dev/null 2>&1 || true
+	sleep 1
+	if problem="$(renew_timer_problem)"; then
+		bad "${problem}"
+		return 1
+	fi
+	ok "renewal timer scheduled; next run $(renew_timer_next_elapse || echo unknown)"
+	return 0
+}
+
+# cert_health checks everything automatic renewal depends on and returns 0 when
+# one of the checks fails, so a certificate that cannot be renewed is reported
+# instead of only showing that certbot once worked.
+cert_health() {
+	local problems=0 problem result days installed issued served want cb
+	if problem="$(renew_timer_problem)"; then
+		bad "${problem}"
+		dim "Reschedule it with repair; an active timer with no next run never renews."
+		problems=$((problems + 1))
+	else
+		ok "renewal timer scheduled; next run $(renew_timer_next_elapse || echo unknown)"
+	fi
+
+	cb="$(certbot_path)"
+	if [[ -x "${cb}" ]] || have "${cb}"; then
+		ok "certbot executable: ${cb}"
+	else
+		bad "certbot is missing at ${cb}; renewal cannot run"
+		problems=$((problems + 1))
+	fi
+
+	if unit_exists "${RENEW_SERVICE}"; then
+		result="$(systemctl show -p Result --value "${RENEW_SERVICE}" 2>/dev/null || true)"
+		case "${result}" in
+		"" | success | n/a) ok "the last renewal run succeeded" ;;
+		*)
+			bad "the last renewal run failed (${result})"
+			dim "journalctl -u ${RENEW_SERVICE} -n 50 --no-pager"
+			problems=$((problems + 1))
+			;;
+		esac
+	fi
+
+	days="$(cert_days_left || echo "")"
+	if [[ "${days}" =~ ^-?[0-9]+$ ]]; then
+		if ((days < 0)); then
+			bad "the certificate expired ${days#-} days ago"
+			problems=$((problems + 1))
+		elif ((days < 14)); then
+			bad "the certificate expires in ${days} days; renewal is not keeping up"
+			problems=$((problems + 1))
+		else
+			ok "certificate valid for ${days} more days"
+		fi
+	fi
+
+	# A renewal that issued a certificate but never deployed it leaves the
+	# installed copy behind the lineage certbot manages.
+	if [[ -r "${TLS_DIR}/fullchain.pem" && -r "${LE_LIVE_DIR}/fullchain.pem" ]]; then
+		installed="$(cert_serial "${TLS_DIR}/fullchain.pem")"
+		issued="$(cert_serial "${LE_LIVE_DIR}/fullchain.pem")"
+		if [[ -n "${installed}" && -n "${issued}" ]]; then
+			if [[ "${installed}" == "${issued}" ]]; then
+				ok "the deployed certificate is the issued one"
+			else
+				bad "the deployed certificate is not the issued one; the deploy hook did not finish"
+				dim "run 'certificate → renew' or re-run the installer to publish it"
+				problems=$((problems + 1))
+			fi
+		fi
+	fi
+
+	# A service that was not reloaded keeps serving the previous certificate
+	# even though the new one is installed.
+	want="$(cert_serial "${TLS_DIR}/fullchain.pem")"
+	if [[ -n "${want}" ]] && have openssl && have timeout &&
+		ss -Hltn "( sport = :${PROXY_PORT:-443} )" 2>/dev/null | grep -q .; then
+		served="$(timeout 8 openssl s_client -connect "127.0.0.1:${PROXY_PORT:-443}" \
+			-servername "$(info_value PUBLIC_HOST)" -showcerts </dev/null 2>/dev/null |
+			openssl x509 -noout -serial 2>/dev/null | sed 's/^serial=//')"
+		if [[ -n "${served}" && "${served}" != "${want}" ]]; then
+			bad "the proxy is still serving the previous certificate"
+			problems=$((problems + 1))
+		fi
+	fi
+
+	((problems == 0))
+}
+
+
 url_port() { # url_port PROXY|API -> the port in that URL, defaulting sensibly
 	local url default hostport port
 	if [[ "$1" == "API" ]]; then
@@ -253,7 +423,7 @@ api_port_conflict() {
 
 # --- Dashboard --------------------------------------------------------------
 dashboard() {
-	local state days host mode version release
+	local state days host mode version release next renew_problem
 	heading "Dashboard"
 
 	# Installation
@@ -293,6 +463,11 @@ dashboard() {
 	done
 	printf '\n'
 	printf '  %-22s %s %s\n' "Renewal timer" "$(state_glyph "$(unit_state "${RENEW_TIMER}")")" "${RENEW_TIMER}"
+	if renew_problem="$(renew_timer_problem)"; then
+		printf '  %-22s %sno execution scheduled — run repair%s\n' "" "${C_RED}" "${C_RESET}"
+	elif next="$(renew_timer_next_elapse)"; then
+		printf '  %-22s %s\n' "" "next check ${next}"
+	fi
 
 	# Certificate
 	say ""
@@ -524,18 +699,13 @@ policy_valid_sentence() {
 }
 
 cert_covers_sentence() {
-	local host check
+	local host
 	host="$(info_value PUBLIC_HOST)"
 	[[ -n "${host}" && -r "${TLS_DIR}/fullchain.pem" ]] || {
 		printf 'unknown'
 		return
 	}
-	if [[ "${host}" =~ ^[0-9.]+$ ]]; then
-		check=(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -checkip "${host}")
-	else
-		check=(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -checkhost "${host}")
-	fi
-	if "${check[@]}" >/dev/null 2>&1; then
+	if cert_covers "${host}" "${TLS_DIR}/fullchain.pem"; then
 		printf '%syes%s' "${C_GREEN}" "${C_RESET}"
 	else
 		printf '%sno%s' "${C_RED}" "${C_RESET}"
@@ -789,16 +959,9 @@ cert_status() {
 	printf '  %-20s %s\n' "Valid until" "$(cert_field -enddate | cut -d= -f2)"
 	printf '  %-20s %s\n' "Days remaining" "${days}"
 	printf '  %-20s %s\n' "Names" "$(cert_field -ext subjectAltName | tail -n +2 | tr -d ' ')"
-	printf '  %-20s %s\n' "Renewal timer" "$(unit_state "${RENEW_TIMER}")"
-	local cb
-	cb="$(certbot_path)"
-	if [[ -x "${cb}" ]] || have "${cb}"; then
-		printf '  %-20s %s\n' "certbot" "$( "${cb}" --version 2>/dev/null | head -1 )"
-	fi
-	if [[ "${days}" =~ ^[0-9-]+$ ]] && ((days < 14)); then
-		say ""
-		warn "the certificate expires in ${days} days; run 'certificate → renew' or check the timer"
-	fi
+	say ""
+	dim "Automatic renewal:"
+	cert_health || true
 	say ""
 	dim "Chain sent to clients:"
 	openssl s_client -connect "127.0.0.1:${PROXY_PORT:-443}" -servername "$(info_value PUBLIC_HOST)" -showcerts </dev/null 2>/dev/null |
@@ -840,6 +1003,12 @@ cert_renew() {
 
 	if [[ ${rc} -eq 0 ]]; then
 		ok "renewal command finished; the deploy hook reloaded the services"
+		local problem
+		if problem="$(renew_timer_problem)"; then
+			say ""
+			warn "${problem}"
+			info "automatic renewal will not run; use repair to reschedule the timer"
+		fi
 		return 0
 	fi
 
@@ -1899,6 +2068,22 @@ repair_menu() {
 			fi
 		fi
 	done
+
+	# The renewal timer must have a future execution, not just be active: a
+	# timer started with OnBootSec=/OnUnitActiveSec= stays "active (elapsed)"
+	# after a restart and silently stops automatic renewal.
+	local renew_problem
+	if renew_problem="$(renew_timer_problem)"; then
+		say ""
+		warn "${renew_problem}"
+		if confirm "Reschedule the renewal timer?" yes; then
+			if renew_timer_repair; then
+				fixed=1
+			else
+				warn "re-run the installer to replace the timer unit file"
+			fi
+		fi
+	fi
 
 	# Units missing entirely: offer a full re-install with the saved settings.
 	local missing=0
