@@ -13,9 +13,12 @@ MODE="${PISHCORD_RELAY_MODE:-@MODE@}"
 PUBLIC_IP="${PISHCORD_RELAY_PUBLIC_IP:-@PUBLIC_IP@}"
 PUBLIC_HOST="${PISHCORD_RELAY_PUBLIC_HOST:-@PUBLIC_HOST@}"
 CERT_NAME="${PISHCORD_RELAY_CERT_NAME:-pishcord-relay}"
-SRC_DIR="/etc/letsencrypt/live/${CERT_NAME}"
-DST_DIR="/etc/pishcord-relay/tls"
-GROUP="pishcord-relay"
+# The directories and the group are overridable so the hook can be exercised
+# without touching a live installation; production uses these defaults.
+SRC_DIR="${PISHCORD_RELAY_TLS_SRC_DIR:-/etc/letsencrypt/live/${CERT_NAME}}"
+DST_DIR="${PISHCORD_RELAY_TLS_DIR:-/etc/pishcord-relay/tls}"
+GROUP="${PISHCORD_RELAY_TLS_GROUP:-pishcord-relay}"
+PROXY_GROUP="${PISHCORD_RELAY_TLS_PROXY_GROUP:-proxy}"
 API_UNIT="pishcord-relay-api.service"
 SQUID_UNIT="pishcord-relay-squid.service"
 COTURN_UNIT="${PISHCORD_RELAY_COTURN_UNIT:-pishcord-relay-coturn.service}"
@@ -27,6 +30,20 @@ die() {
 	exit 1
 }
 
+# cert_covers NAME FILE succeeds when FILE's certificate is issued for NAME.
+# openssl x509 -checkhost/-checkip exit 0 even when the name does NOT match
+# (OpenSSL 3.0), so the printed verdict, not the exit status, is checked.
+cert_covers() { # cert_covers NAME FILE
+	local name="$1" file="$2" out
+	if [[ "${name}" =~ ^[0-9.]+$ ]]; then
+		out="$(openssl x509 -in "${file}" -noout -checkip "${name}" 2>/dev/null || true)"
+	else
+		out="$(openssl x509 -in "${file}" -noout -checkhost "${name}" 2>/dev/null || true)"
+	fi
+	[[ "${out}" == *' does match certificate' ]]
+}
+
+
 [[ ${EUID} -eq 0 ]] || die "must run as root"
 
 [[ -r "${SRC_DIR}/fullchain.pem" ]] || die "missing ${SRC_DIR}/fullchain.pem"
@@ -35,36 +52,71 @@ die() {
 # The whole point of checking the name: clients reject a TLS connection whose
 # certificate does not contain the authority they connected to.
 if [[ "${MODE}" == "domain" ]]; then
-	if ! openssl x509 -in "${SRC_DIR}/fullchain.pem" -noout -checkhost "${PUBLIC_HOST}" >/dev/null 2>&1; then
+	if ! cert_covers "${PUBLIC_HOST}" "${SRC_DIR}/fullchain.pem"; then
 		die "certificate in ${SRC_DIR} does not cover ${PUBLIC_HOST}"
 	fi
 else
-	if ! openssl x509 -in "${SRC_DIR}/fullchain.pem" -noout -checkip "${PUBLIC_IP}" >/dev/null 2>&1; then
+	if ! cert_covers "${PUBLIC_IP}" "${SRC_DIR}/fullchain.pem"; then
 		die "certificate in ${SRC_DIR} does not cover IP ${PUBLIC_IP}"
 	fi
 fi
 
+getent group "${GROUP}" >/dev/null 2>&1 ||
+	die "group ${GROUP} does not exist, so the services could not read the private key"
+
 install -d -m 0755 -o root -g root "${DST_DIR}"
+
+# Nothing is published before every file of the new pair exists. They are
+# written next to the live ones, checked against each other, and only then
+# renamed into place, so a failed renewal leaves the working certificate
+# exactly as it was and a half-written file can never be served.
+staged=()
+cleanup() {
+	(( ${#staged[@]} == 0 )) && return 0
+	rm -f -- "${staged[@]}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+fullchain_new="${DST_DIR}/fullchain.pem.new"
+privkey_new="${DST_DIR}/privkey.pem.new"
+squid_new="${DST_DIR}/squid.pem.new"
+staged=("${fullchain_new}" "${privkey_new}" "${squid_new}")
+
 # Copy rather than symlink: /etc/letsencrypt/live is root-only, and the services
 # run unprivileged.
-install -m 0644 -o root -g root "${SRC_DIR}/fullchain.pem" "${DST_DIR}/fullchain.pem"
-install -m 0640 -o root -g "${GROUP}" "${SRC_DIR}/privkey.pem" "${DST_DIR}/privkey.pem"
+install -m 0644 -o root -g root "${SRC_DIR}/fullchain.pem" "${fullchain_new}"
+install -m 0640 -o root -g "${GROUP}" "${SRC_DIR}/privkey.pem" "${privkey_new}"
+
+# A certificate and a key that do not belong together produce a listener that
+# starts and then fails every handshake, so verify the pair before publishing.
+cert_pub="$(openssl x509 -in "${fullchain_new}" -noout -pubkey 2>/dev/null || true)"
+key_pub="$(openssl pkey -in "${privkey_new}" -pubout 2>/dev/null || true)"
+if [[ -z "${cert_pub}" || -z "${key_pub}" || "${cert_pub}" != "${key_pub}" ]]; then
+	die "the new certificate and private key do not match; keeping the installed files"
+fi
 
 # Squid's https_port reads the certificate and its key from one PEM file when
 # built against OpenSSL, so publish a combined copy that only Squid can read.
-squid_pem="${DST_DIR}/squid.pem"
-cat "${SRC_DIR}/fullchain.pem" "${SRC_DIR}/privkey.pem" >"${squid_pem}.new"
-if getent group proxy >/dev/null 2>&1; then
-	chown root:proxy "${squid_pem}.new"
+cat "${fullchain_new}" "${privkey_new}" >"${squid_new}"
+if getent group "${PROXY_GROUP}" >/dev/null 2>&1; then
+	chown "root:${PROXY_GROUP}" "${squid_new}"
 else
-	warn "group 'proxy' does not exist yet; keeping ${squid_pem} root-owned"
-	chown root:root "${squid_pem}.new"
+	warn "group '${PROXY_GROUP}' does not exist yet; keeping ${DST_DIR}/squid.pem root-owned"
+	chown root:root "${squid_new}"
 fi
-chmod 0640 "${squid_pem}.new"
-mv "${squid_pem}.new" "${squid_pem}"
+chmod 0640 "${squid_new}"
+
+# Every new file is complete and consistent; publish them.
+mv -f "${fullchain_new}" "${DST_DIR}/fullchain.pem"
+mv -f "${privkey_new}" "${DST_DIR}/privkey.pem"
+mv -f "${squid_new}" "${DST_DIR}/squid.pem"
+staged=()
+trap - EXIT
 
 expiry="$(openssl x509 -in "${DST_DIR}/fullchain.pem" -noout -enddate | cut -d= -f2)"
 log "installed certificate for ${PUBLIC_HOST} (expires ${expiry})"
+
+reload_failed=0
 
 reload_unit() {
 	local unit="$1"
@@ -77,7 +129,10 @@ reload_unit() {
 		return 0
 	fi
 	log "restarting ${unit}"
-	systemctl restart "${unit}"
+	if ! systemctl restart "${unit}"; then
+		warn "restarting ${unit} failed; it may still serve the previous certificate"
+		reload_failed=1
+	fi
 }
 
 # Squid re-reads its TLS certificate on SIGHUP. A reload keeps established
@@ -93,14 +148,24 @@ reload_squid() {
 	fi
 	if systemctl reload "${SQUID_UNIT}" 2>/dev/null; then
 		log "reloaded ${SQUID_UNIT}"
+	elif systemctl restart "${SQUID_UNIT}"; then
+		warn "reload of ${SQUID_UNIT} failed; restarted it"
 	else
-		warn "reload of ${SQUID_UNIT} failed; restarting it"
-		systemctl restart "${SQUID_UNIT}"
+		warn "reload of ${SQUID_UNIT} failed and it did not restart; it may still serve the previous certificate"
+		reload_failed=1
 	fi
 }
 
 reload_unit "${API_UNIT}"
 reload_unit "${COTURN_UNIT}"
 reload_squid
+
+# A service that did not pick the new certificate up keeps serving the previous
+# one until its next restart, so say so instead of reporting success.
+if ((reload_failed)); then
+	printf 'pishcord-relay-tls-deploy: error: %s\n' \
+		"the certificate is installed, but a service did not reload it" >&2
+	exit 1
+fi
 
 log "done"
