@@ -238,22 +238,28 @@ print_progress() {
 	if ((step > 0)); then
 		stage_done[step - 1]=1
 	fi
-	local i name inner=54 label_width title="Installation progress" pad
+	local i name inner=54 label_width title="Installation progress" pad widest
+	widest="$(report_inner)"
 	for name in "${stage_names[@]}"; do
 		(( ${#name} + 7 > inner )) && inner=$(( ${#name} + 7 ))
 	done
+	# A stage list must not push the box past the screen either.
+	((inner > widest)) && inner="${widest}"
 	# Inner width is " [OK] " (6) plus the padded name (label_width) plus " ".
 	label_width=$((inner - 7))
 	pad=$((inner - ${#title} - 3))
 	((pad < 1)) && pad=1
 	printf '\n  %s╭─ %s %s╮%s\n' "${C_CYAN}" "${title}" "$(repeat_char "${pad}" '─')" "${C_RESET}"
 	for i in "${!stage_names[@]}"; do
+		# a name longer than the box is cut rather than pushing the border out
+		name="${stage_names[i]}"
+		(( ${#name} > label_width )) && name="${name:0:label_width}"
 		if [[ "${stage_failed[i]:-0}" == "1" ]]; then
-			printf '  │ %s[!!]%s %-*s │\n' "${C_RED}" "${C_RESET}" "${label_width}" "${stage_names[i]}"
+			printf '  │ %s[!!]%s %-*s │\n' "${C_RED}" "${C_RESET}" "${label_width}" "${name}"
 		elif [[ "${stage_done[i]:-0}" == "1" ]]; then
-			printf '  │ %s[OK]%s %-*s │\n' "${C_GREEN}" "${C_RESET}" "${label_width}" "${stage_names[i]}"
+			printf '  │ %s[OK]%s %-*s │\n' "${C_GREEN}" "${C_RESET}" "${label_width}" "${name}"
 		else
-			printf '  │ %s[--]%s %-*s │\n' "${C_DIM}" "${C_RESET}" "${label_width}" "${stage_names[i]}"
+			printf '  │ %s[--]%s %-*s │\n' "${C_DIM}" "${C_RESET}" "${label_width}" "${name}"
 		fi
 	done
 	printf '  %s╰%s╯%s\n' "${C_CYAN}" "$(repeat_char "${inner}" '─')" "${C_RESET}"
@@ -2544,21 +2550,51 @@ run_verification() {
 # --- Installation summary ---------------------------------------------------
 # The summary is a boxed, aligned report: every line is padded from a measured
 # width, so a longer host name or release tag cannot break the frame.
-report_rule() { printf '  %s╭%s╮%s\n' "${C_CYAN}" "$(repeat_char 68 '─')" "${C_RESET}"; }
-report_end() { printf '  %s╰%s╯%s\n' "${C_CYAN}" "$(repeat_char 68 '─')" "${C_RESET}"; }
-report_sep() { printf '  %s├%s┤%s\n' "${C_CYAN}" "$(repeat_char 68 '─')" "${C_RESET}"; }
+# REPORT_INNER is the measured inner width shared by every line of a report, so
+# the border closes on every row: 68 columns on a normal terminal, narrower on a
+# small one, and never more than the screen holds. It is cached because every
+# row asks for it.
+REPORT_INNER=""
+report_inner() {
+	if [[ -z "${REPORT_INNER}" ]]; then
+		local cols="${COLUMNS:-}"
+		[[ "${cols}" =~ ^[0-9]+$ ]] || cols="$(tput cols 2>/dev/null || echo 80)"
+		[[ "${cols}" =~ ^[0-9]+$ ]] || cols=80
+		# two columns of indent and two border columns
+		REPORT_INNER=$((cols - 4))
+		((REPORT_INNER > 68)) && REPORT_INNER=68
+		((REPORT_INNER < 44)) && REPORT_INNER=44
+	fi
+	printf '%s' "${REPORT_INNER}"
+}
+report_rule() { printf '  %s╭%s╮%s\n' "${C_CYAN}" "$(repeat_char "$(report_inner)" '─')" "${C_RESET}"; }
+report_end() { printf '  %s╰%s╯%s\n' "${C_CYAN}" "$(repeat_char "$(report_inner)" '─')" "${C_RESET}"; }
+report_sep() { printf '  %s├%s┤%s\n' "${C_CYAN}" "$(repeat_char "$(report_inner)" '─')" "${C_RESET}"; }
+# report_fit cuts a single token that is wider than the space left for it (a URL
+# or a path on a narrow terminal), so it cannot push the border out of line.
+report_fit() {
+	local text="$1" limit="$2"
+	if ((${#text} > limit)); then
+		printf '%s' "${text:0:limit - 1}…"
+	else
+		printf '%s' "${text}"
+	fi
+}
 report_text() {
-	local text="$1" plain len pad
+	local text="$1" plain len pad inner
+	inner="$(report_inner)"
 	plain="$(printf '%s' "${text}" | sed 's/\x1b\[[0-9;]*m//g')"
 	len=${#plain}
-	pad=$((66 - len))
+	# "│ " before the text and " │" after it
+	pad=$((inner - 2 - len))
 	((pad < 0)) && pad=0
 	printf '  %s│%s %s%*s %s│%s\n' "${C_CYAN}" "${C_RESET}" "${text}" "${pad}" "" "${C_CYAN}" "${C_RESET}"
 }
 # report_kv pads the key to a column and wraps a long value onto continuation
 # lines, so a long host name or a full command never pushes the frame open.
 report_kv() {
-	local key="$1" value="${2-}" pad prefix indent rest word cur
+	local key="$1" value="${2-}" pad prefix indent rest word cur inner
+	inner="$(report_inner)"
 	pad=$((18 - ${#key}))
 	((pad < 0)) && pad=0
 	prefix="$(printf '%s%*s  ' "${key}" "${pad}" "")"
@@ -2568,9 +2604,14 @@ report_kv() {
 	while [[ -n "${rest}" ]]; do
 		word="${rest%% *}"
 		if [[ "${rest}" == *' '* ]]; then rest="${rest#* }"; else rest=""; fi
-		if ((${#cur} + 1 + ${#word} > 66)); then
-			report_text "${cur}"
-			cur="${indent}${word}"
+		if ((${#cur} + 1 + ${#word} > inner - 2)); then
+			# a row that is only the key padding would draw an empty line, so it
+			# is skipped when the key is empty and the value starts on its own row
+			if [[ "${cur}" == *[![:space:]]* ]]; then
+				report_text "${cur}"
+			fi
+			# the value column starts under the key column (20 columns)
+			cur="${indent}$(report_fit "${word}" $((inner - 22)))"
 		elif [[ "${cur}" == "${prefix}" ]]; then
 			cur="${cur}${word}"
 		else
@@ -2580,15 +2621,18 @@ report_kv() {
 	report_text "${cur}"
 }
 report_title() {
-	local text="Pishcord-relay $1" pad
-	pad=$((64 - ${#text}))
+	local text="Pishcord-relay $1" pad inner
+	inner="$(report_inner)"
+	# the same "│ " and " │" as report_text, so the border lines up with it
+	pad=$((inner - 2 - ${#text}))
 	((pad < 0)) && pad=0
 	printf '  %s│%s %sPishcord-relay%s %s%*s %s│%s\n' \
 		"${C_CYAN}" "${C_RESET}" "${C_BOLD}${C_CYAN}" "${C_RESET}" "$1" "${pad}" "" "${C_CYAN}" "${C_RESET}"
 }
 report_center() {
-	local text="$1" pad left right
-	pad=$((68 - ${#text}))
+	local text="$1" pad left right inner
+	inner="$(report_inner)"
+	pad=$((inner - ${#text}))
 	((pad < 0)) && pad=0
 	left=$((pad / 2))
 	right=$((pad - left))

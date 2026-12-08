@@ -40,15 +40,28 @@ die() {
 	exit 1
 }
 
-banner() {
-	cat <<EOF
+# repeat_char prints $2 $1 times, so the frame is drawn from a width instead of
+# hand-counted spaces that drift out of line with the border.
+repeat_char() {
+	local n=$1 ch=$2 out=""
+	while ((n-- > 0)); do
+		out+=$ch
+	done
+	printf '%s' "${out}"
+}
 
-${C_CYAN}${C_BOLD}  ╭──────────────────────────────────────────────────────╮
-  │                                                      │
-  │                   Pishcord-relay                      │
-  │                   Installation                       │
-  │                                                      │
-  ╰──────────────────────────────────────────────────────╯${C_RESET}
+banner() {
+	local inner=54 title
+	printf '\n  %s%s╭%s╮%s\n' "${C_CYAN}" "${C_BOLD}" "$(repeat_char "${inner}" '─')" "${C_RESET}"
+	printf '  %s%s│%*s│%s\n' "${C_CYAN}" "${C_BOLD}" "${inner}" "" "${C_RESET}"
+	for title in "Pishcord-relay" "Installation"; do
+		printf '  %s%s│%*s%s%*s│%s\n' "${C_CYAN}" "${C_BOLD}" \
+			$(( (inner - ${#title}) / 2 )) "" "${title}" \
+			$(( inner - ${#title} - (inner - ${#title}) / 2 )) "" "${C_RESET}"
+	done
+	printf '  %s%s│%*s│%s\n' "${C_CYAN}" "${C_BOLD}" "${inner}" "" "${C_RESET}"
+	printf '  %s%s╰%s╯%s\n' "${C_CYAN}" "${C_BOLD}" "$(repeat_char "${inner}" '─')" "${C_RESET}"
+	cat <<EOF
 
   Welcome to Pishcord-relay.
 
