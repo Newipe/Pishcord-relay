@@ -165,29 +165,28 @@ stage_done=()
 stage_failed=()
 
 banner() {
+	printf '\n'
+	report_rule
+	report_text ""
+	report_center "Pishcord-relay"
+	report_center "Installation"
+	report_text ""
+	report_end
 	cat <<EOF
 
-${C_CYAN}${C_BOLD}  ╭──────────────────────────────────────────────────────╮
-  │                                                      │
-  │                   Pishcord-relay                      │
-  │                   Installation                       │
-  │                                                      │
-  ╰──────────────────────────────────────────────────────╯${C_RESET}
+  Welcome to Pishcord-relay ${INSTALLER_VERSION}. This server will host an
+  HTTPS proxy and a TURN relay for Pishcord:
 
-  Welcome to Pishcord-relay ${INSTALLER_VERSION}.
+    - an HTTPS proxy on 443, limited to the destinations in the policy;
+    - a TURN relay on 3478/udp and 5349/tcp for voice and video.
 
-  This server will host two services for Pishcord:
+  A small HTTPS endpoint tells Pishcord how to reach them. It listens on port
+  8443 by default, and the review screen below shows every setting and lets you
+  change it before anything is written. Nothing is decrypted on this server:
+  the proxy forwards encrypted connections and only decides where they go.
 
-    · an HTTPS proxy on 443, limited to the destinations in the policy
-    · a TURN relay on 3478/udp and 5349/tcp for voice and video
-
-  plus a small HTTPS endpoint that tells Pishcord how to reach them. It
-  listens on port 8443 by default; the settings below show the port and let
-  you change it. Nothing on this server is decrypted; the proxy forwards
-  encrypted connections and only decides where they may go.
-
-  Nothing has been changed yet. The steps below are shown as they run,
-  and the summary at the end lists what is reachable and how to manage it.
+  Nothing has been changed yet. Each step is printed as it runs, and the
+  summary at the end lists what is reachable and how to manage it.
 EOF
 }
 
@@ -197,7 +196,9 @@ step_msg() {
 	fi
 	step=$((step + 1))
 	stage_names+=("$*")
-	printf '\n  %s%02d%s  %s%s%s\n' "${C_DIM}" "${step}" "${C_RESET}" "${C_BOLD}" "$*" "${C_RESET}"
+	# The step number is drawn in the accent colour and the label in bold, so a
+	# long install reads as a sequence rather than as loose output.
+	printf '\n  %s%02d%s %s%s%s\n' "${C_CYAN}" "${step}" "${C_RESET}" "${C_BOLD}" "$*" "${C_RESET}"
 }
 # step_failed marks the step that is running right now as failed, so the final
 # progress box does not report a check the installer already knows failed.
@@ -1021,27 +1022,25 @@ EOF
 	# units, so the final summary is the whole picture.
 	select_performance_settings
 
-	cat <<EOF
-
-  This server will be reachable as
-
-    address          ${PUBLIC_HOST} (${PUBLIC_IP})
-    mode             ${MODE}
-    HTTPS proxy      https://${PUBLIC_HOST}:${PROXY_PORT}
-    network config   https://${PUBLIC_HOST}:${API_PORT}/network-config
-    per-client limit ${MAX_CONN_PER_IP} proxy connections
-    TURN (UDP)       turn:${PUBLIC_HOST}:3478?transport=udp
-    TURN (TLS)       turns:${PUBLIC_HOST}:5349?transport=tcp
-
-  Network and performance settings
-
-    proxy bandwidth  ${PROXY_DOWNLOAD_LIMIT_MBIT} Mbps down / ${PROXY_UPLOAD_LIMIT_MBIT} Mbps up per client IP
-    TURN bandwidth   ${TURN_DOWNLOAD_LIMIT_MBIT} Mbps down / ${TURN_UPLOAD_LIMIT_MBIT} Mbps up per client IP
-    API requests     ${PER_IP_RATE_PER_MINUTE}/minute per client IP, burst ${PER_IP_BURST}
-    API ceiling      ${GLOBAL_RATE_PER_MINUTE}/minute, burst ${GLOBAL_BURST}
-    shaping refresh  every ${TC_REFRESH_SECONDS}s, ${TC_MAX_CLIENTS} addresses per service
-
-EOF
+	printf '\n'
+	report_rule
+	report_title "Review before installing"
+	report_sep
+	report_kv "Address" "${PUBLIC_HOST} (${PUBLIC_IP})"
+	report_kv "Mode" "${MODE}"
+	report_kv "HTTPS proxy" "https://${PUBLIC_HOST}:${PROXY_PORT}"
+	report_kv "Network config" "https://${PUBLIC_HOST}:${API_PORT}/network-config"
+	report_kv "Per-client limit" "${MAX_CONN_PER_IP} proxy connections"
+	report_kv "TURN (UDP)" "turn:${PUBLIC_HOST}:3478?transport=udp"
+	report_kv "TURN (TLS)" "turns:${PUBLIC_HOST}:5349?transport=tcp"
+	report_sep
+	report_kv "Proxy bandwidth" "${PROXY_DOWNLOAD_LIMIT_MBIT} Mbps down / ${PROXY_UPLOAD_LIMIT_MBIT} Mbps up per client IP"
+	report_kv "TURN bandwidth" "${TURN_DOWNLOAD_LIMIT_MBIT} Mbps down / ${TURN_UPLOAD_LIMIT_MBIT} Mbps up per client IP"
+	report_kv "API requests" "${PER_IP_RATE_PER_MINUTE}/minute per client IP, burst ${PER_IP_BURST}"
+	report_kv "API ceiling" "${GLOBAL_RATE_PER_MINUTE}/minute, burst ${GLOBAL_BURST}"
+	report_kv "Shaping refresh" "every ${TC_REFRESH_SECONDS}s, ${TC_MAX_CLIENTS} addresses per service"
+	report_end
+	printf '\n'
 	if [[ ${ASSUME_YES} -eq 0 ]]; then
 		local answer
 		while true; do
@@ -2542,64 +2541,116 @@ run_verification() {
 	fi
 }
 
+# --- Installation summary ---------------------------------------------------
+# The summary is a boxed, aligned report: every line is padded from a measured
+# width, so a longer host name or release tag cannot break the frame.
+report_rule() { printf '  %s╭%s╮%s\n' "${C_CYAN}" "$(repeat_char 68 '─')" "${C_RESET}"; }
+report_end() { printf '  %s╰%s╯%s\n' "${C_CYAN}" "$(repeat_char 68 '─')" "${C_RESET}"; }
+report_sep() { printf '  %s├%s┤%s\n' "${C_CYAN}" "$(repeat_char 68 '─')" "${C_RESET}"; }
+report_text() {
+	local text="$1" plain len pad
+	plain="$(printf '%s' "${text}" | sed 's/\x1b\[[0-9;]*m//g')"
+	len=${#plain}
+	pad=$((66 - len))
+	((pad < 0)) && pad=0
+	printf '  %s│%s %s%*s %s│%s\n' "${C_CYAN}" "${C_RESET}" "${text}" "${pad}" "" "${C_CYAN}" "${C_RESET}"
+}
+# report_kv pads the key to a column and wraps a long value onto continuation
+# lines, so a long host name or a full command never pushes the frame open.
+report_kv() {
+	local key="$1" value="${2-}" pad prefix indent rest word cur
+	pad=$((18 - ${#key}))
+	((pad < 0)) && pad=0
+	prefix="$(printf '%s%*s  ' "${key}" "${pad}" "")"
+	indent="$(printf '%20s' '')"
+	cur="${prefix}"
+	rest="${value}"
+	while [[ -n "${rest}" ]]; do
+		word="${rest%% *}"
+		if [[ "${rest}" == *' '* ]]; then rest="${rest#* }"; else rest=""; fi
+		if ((${#cur} + 1 + ${#word} > 66)); then
+			report_text "${cur}"
+			cur="${indent}${word}"
+		elif [[ "${cur}" == "${prefix}" ]]; then
+			cur="${cur}${word}"
+		else
+			cur="${cur} ${word}"
+		fi
+	done
+	report_text "${cur}"
+}
+report_title() {
+	local text="Pishcord-relay $1" pad
+	pad=$((64 - ${#text}))
+	((pad < 0)) && pad=0
+	printf '  %s│%s %sPishcord-relay%s %s%*s %s│%s\n' \
+		"${C_CYAN}" "${C_RESET}" "${C_BOLD}${C_CYAN}" "${C_RESET}" "$1" "${pad}" "" "${C_CYAN}" "${C_RESET}"
+}
+report_center() {
+	local text="$1" pad left right
+	pad=$((68 - ${#text}))
+	((pad < 0)) && pad=0
+	left=$((pad / 2))
+	right=$((pad - left))
+	printf '  %s│%s%*s%s%*s%s│%s\n' "${C_CYAN}" "${C_RESET}" "${left}" "" "${text}" "${right}" "" "${C_CYAN}" "${C_RESET}"
+}
+
 print_report() { # print_report VERIFY_RC
-	local verify_rc="${1:-0}" cert_end="" cert_not_before="" cert_subject="" renew_next="" heading="installation complete"
+	local verify_rc="${1:-0}" cert_end="" cert_not_before="" cert_subject="" renew_next="" heading="installation complete" cb_version=""
 	if [[ -r "${TLS_DIR}/fullchain.pem" ]]; then
 		cert_end="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -enddate | cut -d= -f2)"
 		cert_not_before="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -startdate | cut -d= -f2)"
 		cert_subject="$(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr -d ' ')"
 	fi
-
-	[[ "${verify_rc}" -ne 0 ]] && heading="installed, but one or more checks failed (see above)"
+	[[ "${verify_rc}" -ne 0 ]] && heading="installed, but one or more checks failed"
 	renew_next="$(renew_timer_next_elapse 2>/dev/null || true)"
+	cb_version="$("${CERTBOT}" --version 2>/dev/null | awk '{print $2}' || true)"
+
+	printf '\n'
+	report_rule
+	report_title "${heading}"
+	report_sep
+	report_kv "Server" "${PUBLIC_HOST} (${PUBLIC_IP}), mode ${MODE}"
+	report_kv "HTTPS proxy" "https://${PUBLIC_HOST}:${PROXY_PORT}"
+	report_kv "Network config" "https://${PUBLIC_HOST}:${API_PORT}/network-config"
+	report_kv "TURN (UDP)" "turn:${PUBLIC_HOST}:3478?transport=udp"
+	report_kv "TURN (TLS)" "turns:${PUBLIC_HOST}:5349?transport=tcp"
+	report_kv "Policy files" "${ETC_DIR}/allowed-domains.txt"
+	report_kv "" "${ETC_DIR}/destination-policy.conf (applied: squid-allow.conf)"
+	report_sep
+	report_kv "Release" "${RELEASE_TAG:-unknown} (linux/${RELEASE_ARCH:-unknown}), checksums verified"
+	report_kv "Software" "squid ${SQUID_INSTALLED_VERSION}, coturn ${COTURN_INSTALLED_VERSION:-unknown}, certbot ${cb_version:-unknown}"
+	report_kv "Bandwidth" "proxy ${PROXY_DOWNLOAD_LIMIT_MBIT}/${PROXY_UPLOAD_LIMIT_MBIT} Mbps down/up per client IP"
+	report_kv "" "TURN ${TURN_DOWNLOAD_LIMIT_MBIT}/${TURN_UPLOAD_LIMIT_MBIT} Mbps down/up per client IP (0 = unlimited)"
+	report_kv "API limits" "${PER_IP_RATE_PER_MINUTE}/minute per client IP, burst ${PER_IP_BURST}"
+	report_kv "" "${GLOBAL_RATE_PER_MINUTE}/minute global, burst ${GLOBAL_BURST}"
+	report_sep
+	report_kv "Certificate" "${TLS_DIR}/fullchain.pem"
+	report_kv "" "${cert_subject:-SAN unavailable}"
+	report_kv "Valid" "${cert_not_before:-?} to ${cert_end:-?}"
+	report_kv "Renewal" "${RENEW_TIMER}, next run ${renew_next:-unknown}"
+	report_kv "" "certbot decides; the timer only checks four times a day"
+	report_sep
+	report_kv "Firewall" "80/tcp, ${PROXY_PORT}/tcp, ${API_PORT}/tcp, 3478/udp, 5349/tcp,"
+	report_kv "" "49152-65535/udp (also open these in your provider's firewall)"
+	report_kv "Services" "systemctl status ${SQUID_UNIT} ${COTURN_UNIT} ${API_UNIT}"
+	report_kv "Management" "sudo pishcord-relay"
+	report_kv "Re-check" "sudo pishcord-relay diagnostics"
+	report_end
 
 	cat <<EOF
 
-==========================================================================
-Pishcord-relay ${heading}
-==========================================================================
-Server address       ${PUBLIC_HOST} (${PUBLIC_IP}), mode: ${MODE}
+  Next steps
 
-HTTPS CONNECT proxy  https://${PUBLIC_HOST}:${PROXY_PORT}
-Network config URL   https://${PUBLIC_HOST}:${API_PORT}/network-config
-TURN endpoints       turn:${PUBLIC_HOST}:3478?transport=udp
-                     turns:${PUBLIC_HOST}:5349?transport=tcp
-Destination policy   ${ETC_DIR}/allowed-domains.txt
-                     ${ETC_DIR}/destination-policy.conf
-                     (applied: ${ETC_DIR}/squid-allow.conf)
+    1. Add this server in Pishcord: Settings -> Custom Profile, then set
+       Network Configuration URL to
+         https://${PUBLIC_HOST}:${API_PORT}/network-config
+    2. Connect once and confirm the proxy and voice both work.
+    3. Keep the certificate renewing: the timer is installed and verified;
+       'sudo pishcord-relay cert status' shows the next check at any time.
 
-Release              ${RELEASE_TAG:-unknown} (linux/${RELEASE_ARCH:-unknown})
-                     binaries verified against checksums.txt
-Software             squid ${SQUID_INSTALLED_VERSION}
-                     coturn ${COTURN_INSTALLED_VERSION:-unknown}
-                     certbot $("${CERTBOT}" --version 2>/dev/null | awk '{print $2}')
-Bandwidth limits     proxy ${PROXY_DOWNLOAD_LIMIT_MBIT}/${PROXY_UPLOAD_LIMIT_MBIT} Mbps down/up per client IP
-                     TURN ${TURN_DOWNLOAD_LIMIT_MBIT}/${TURN_UPLOAD_LIMIT_MBIT} Mbps down/up per client IP
-                     0 means unlimited; applied with tc per client IP
-API limits           ${PER_IP_RATE_PER_MINUTE}/minute per client IP, burst ${PER_IP_BURST}
-                     ${GLOBAL_RATE_PER_MINUTE}/minute global, burst ${GLOBAL_BURST}
-
-TLS certificate      ${TLS_DIR}/fullchain.pem
-                     ${cert_subject:-SAN unavailable}
-                     valid ${cert_not_before:-?} to ${cert_end:-?}
-Renewal              ${RENEW_TIMER}, four times a day (certbot decides)
-                     next run ${renew_next:-unknown}
-                     deploy hook ${HOOK}
-
-Firewall ports       80/tcp, ${PROXY_PORT}/tcp, ${API_PORT}/tcp,
-                     3478/udp, 5349/tcp, 49152-65535/udp
-
-Services             systemctl status ${SQUID_UNIT} ${COTURN_UNIT} ${API_UNIT}
-Bandwidth shaper     "${TC_SCRIPT}" status
-Management console   sudo pishcord-relay
-Re-check any time    sudo pishcord-relay diagnostics
-Uninstall safely     sudo pishcord-relay  (option 10)
-Server daemon        ${DAEMON} (pishcord-relay-api.service)
-                     keeps configuration and certificates unless you purge
-
-In Pishcord: Settings -> Custom Profile -> add this server:
-  Network Configuration URL: https://${PUBLIC_HOST}:${API_PORT}/network-config
-==========================================================================
+  Manage the relay with 'sudo pishcord-relay'. Configuration, domain policy
+  and certificates live in ${ETC_DIR} and survive updates.
 EOF
 }
 
