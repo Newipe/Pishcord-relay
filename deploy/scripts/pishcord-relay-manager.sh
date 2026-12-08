@@ -448,6 +448,14 @@ turn_urls() { config_value TURN_URLS; }
 
 installed() { [[ -x "${BIN}" && -r "${CONFIG_FILE}" ]]; }
 
+# The installer writes config.env 0640 root:pishcord-relay, so a normal user
+# cannot read the configuration and installed() fails. That is not a missing
+# installation, and saying so sends people to reinstall a working relay, so the
+# console tells them to use sudo instead.
+installed_but_unreadable() {
+	[[ ${EUID} -ne 0 && -e "${CONFIG_FILE}" && ! -r "${CONFIG_FILE}" ]]
+}
+
 require_install() {
 	installed || die "Pishcord-relay is not installed on this server (missing ${BIN} or ${CONFIG_FILE})"
 }
@@ -3027,13 +3035,24 @@ Usage: ${PROGRAM} [command]
   version               Print the version
   help                  This text
 
-Environment: NO_COLOR disables colour. Read-only commands work as any user;
-changing commands need root.
+Environment: NO_COLOR disables colour. The configuration is readable by root
+only, so run the console with sudo; help and version work without it.
 EOF
 }
 
 main() {
 	local cmd="${1:-}"
+	# Help and the version need nothing from the installation; everything else
+	# reads the root-only configuration, so name that before a working relay is
+	# reported as missing.
+	case "${cmd}" in
+	version | --version | help | -h | --help) ;;
+	*)
+		if installed_but_unreadable; then
+			die "${PROGRAM} is installed on this server, but its configuration is only readable by root. Run it with sudo: sudo ${PROGRAM}"
+		fi
+		;;
+	esac
 	case "${cmd}" in
 	"") menu ;;
 	dashboard | status) dashboard ;;
