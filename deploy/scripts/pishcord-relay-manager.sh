@@ -156,18 +156,117 @@ panel_open() {
 }
 panel_rule() { printf '  %s%s%s%s%s\n' "${C_DIM}" "${G_ML}" "$(rule_line $(( $(ui_width) + 2 )))" "${G_MR}" "${C_RESET}"; }
 panel_close() { printf '  %s%s%s%s%s\n' "${C_DIM}" "${G_BL}" "$(rule_line $(( $(ui_width) + 2 )))" "${G_BR}" "${C_RESET}"; }
-panel_text() {
-	local text="${1-}" w pad
-	w="$(ui_width)"
-	pad=$((w - $(vis_len "${text}")))
+# panel_row prints one framed row, padded to the panel's inner width. The
+# padding is measured on the visible width, so a row containing colour still
+# lines up with the border.
+panel_row() {
+	local text="${1-}" pad
+	pad=$(( $(ui_width) - $(vis_len "${text}") ))
 	((pad < 0)) && pad=0
-	printf '  %s%s%s %s%*s %s%s%s\n' "${C_DIM}" "${G_V}" "${C_RESET}" "${text}" "${pad}" "" "${C_DIM}" "${G_V}" "${C_RESET}"
+	printf '  %s%s%s %s%*s %s%s%s\n' \
+		"${C_DIM}" "${G_V}" "${C_RESET}" "${text}" "${pad}" "" "${C_DIM}" "${G_V}" "${C_RESET}"
 }
+
+# clip_ansi TEXT LIMIT cuts TEXT to at most LIMIT visible columns, keeping
+# colour sequences whole and marking the cut with an ellipsis. Something that
+# already fits comes back unchanged. It is the last resort: rows are wrapped
+# rather than cut wherever there is room to wrap them.
+clip_ansi() {
+	local text="${1-}" limit="${2:-0}" out="" vis=0 seq
+	((limit > 0)) || {
+		printf '%s' "${text}"
+		return 0
+	}
+	(($(vis_len "${text}") > limit)) || {
+		printf '%s' "${text}"
+		return 0
+	}
+	while [[ -n "${text}" ]]; do
+		if [[ "${text}" =~ ^$'\033'\[[0-9\;]*m ]]; then
+			seq="${BASH_REMATCH[0]}"
+			out+="${seq}"
+			text="${text:${#seq}}"
+			continue
+		fi
+		if ((vis >= limit - 1)); then
+			out+="…"
+			break
+		fi
+		out+="${text:0:1}"
+		text="${text:1}"
+		vis=$((vis + 1))
+	done
+	printf '%s' "${out}"
+}
+
+# panel_paragraph writes TEXT across as many rows as it needs, breaking between
+# words so no row can ever be wider than the panel. PREFIX (a padded key) is
+# written before the first row only, and OFFSET is its width, so continuation
+# rows line up under the value instead of under the key.
+panel_paragraph() {
+	local text="${1-}" prefix="${2-}" offset="${3:-0}" w limit line="" word
+	local -a words=()
+	w="$(ui_width)"
+	limit=$((w - offset))
+	if ((limit < 16)); then
+		# the key column leaves no usable room beside it: put the key on its
+		# own row and give the value the full width under it
+		[[ -n "${prefix}" ]] && panel_row "${prefix}"
+		prefix=""
+		offset=0
+		limit=${w}
+	fi
+	read -r -a words <<<"${text}" || true
+	if ((${#words[@]} == 0)); then
+		panel_row "${prefix}"
+		return 0
+	fi
+	for word in "${words[@]}"; do
+		if [[ -z "${line}" ]]; then
+			line="$(clip_ansi "${word}" "${limit}")"
+		elif (($(vis_len "${line}") + 1 + $(vis_len "${word}") <= limit)); then
+			line="${line} ${word}"
+		else
+			# the key column already occupies offset columns on the first row
+			if [[ -n "${prefix}" ]]; then
+				panel_row "${prefix}${line}"
+				prefix=""
+			else
+				panel_row "$(printf '%*s%s' "${offset}" "" "${line}")"
+			fi
+			line="$(clip_ansi "${word}" "${limit}")"
+		fi
+	done
+	if [[ -n "${prefix}" ]]; then
+		panel_row "${prefix}${line}"
+	else
+		panel_row "$(printf '%*s%s' "${offset}" "" "${line}")"
+	fi
+}
+
+panel_text() {
+	local text="${1-}"
+	if (($(vis_len "${text}") <= $(ui_width))); then
+		panel_row "${text}"
+	else
+		panel_paragraph "${text}" "" 0
+	fi
+}
+
 panel_kv() { # panel_kv KEY VALUE [KEY WIDTH]
-	local key="$1" value="${2-}" kw="${3:-20}" pad
+	local key="$1" value="${2-}" kw="${3:-20}" pad keycol
+	# a narrow terminal cannot afford a wide key column: shrink it before the
+	# value runs out of room, then make sure the key itself still fits
+	((kw > $(ui_width) - 24)) && kw=$(( $(ui_width) - 24 ))
+	((kw < ${#key})) && kw=${#key}
 	pad=$((kw - ${#key}))
 	((pad < 0)) && pad=0
-	panel_text "$(printf '%s%*s  %s' "${key}" "${pad}" "" "${value}")"
+	keycol=$(( ${#key} + pad + 2 ))
+	if (($(vis_len "${value}") + keycol <= $(ui_width))); then
+		panel_row "$(printf '%s%*s  %s' "${key}" "${pad}" "" "${value}")"
+	else
+		panel_paragraph "${value}" "$(printf '%s%*s  ' "${key}" "${pad}" "")" "${keycol}"
+	fi
 }
 
 # badge maps a unit state to a short, coloured word.
@@ -234,21 +333,48 @@ menu_select() {
 		return 0
 	fi
 
+# The block is redrawn in place: the title and its blank line stay put, then n
+# item rows and one hint row. Every row starts by clearing from column 0, so a
+# shorter label never leaves the tail of a longer one behind, and the label and
+# description are fitted to the terminal so no row can wrap: a wrapped row
+# would make the redraw skip a line and write over the screen above it.
 	printf '  %s%s%s\n\n' "${C_BOLD}${C_ACC}" "${title}" "${C_RESET}"
 	printf '\e[?25l'
+	# the label column is measured from this menu's own entries, so every menu
+	# lines its descriptions up and no label is cut short to fit a fixed width
+	local cols lw dw hint label_len
+	cols="$(ui_columns)"
+	lw=0
+	for ((i = 0; i < n; i++)); do
+		label_len=$(vis_len "${items[i]%%|*}")
+		# two columns of padding so the longest label still reads as a column
+		((label_len + 2 > lw)) && lw=$((label_len + 2))
+	done
+	((lw > 26)) && lw=26
+	((lw < 10)) && lw=10
+	((lw > cols - 16)) && lw=$((cols - 16))
+	dw=$((cols - lw - 6))
+	((dw < 12)) && dw=12
+	if ((cols >= 58)); then
+		hint='arrows move | Enter select | number jumps | q back'
+	elif ((cols >= 40)); then
+		hint='arrows move | Enter select | q back'
+	else
+		hint='Enter select | q back'
+	fi
 	while :; do
 		for ((i = 0; i < n; i++)); do
-			label="${items[i]%%|*}"
+			label="$(clip_ansi "${items[i]%%|*}" "${lw}")"
 			desc=""
-			[[ "${items[i]}" == *'|'* ]] && desc="${items[i]#*|}"
+			[[ "${items[i]}" == *'|'* ]] && desc="$(clip_ansi "${items[i]#*|}" "${dw}")"
 			if ((i == sel)); then
-				printf '\033[K  %s%s%s %s%-22s%s %s%s%s\n' "${C_ACC}${C_BOLD}" "${G_PTR}" "${C_RESET}" \
-					"${C_BOLD}" "${label}" "${C_RESET}" "${C_DIM}" "${desc}" "${C_RESET}"
+				printf '\r\033[K  %s%s%s %s%-*s%s %s%s%s\n' "${C_ACC}${C_BOLD}" "${G_PTR}" "${C_RESET}" \
+					"${C_BOLD}" "${lw}" "${label}" "${C_RESET}" "${C_DIM}" "${desc}" "${C_RESET}"
 			else
-				printf '\033[K    %-22s %s%s%s\n' "${label}" "${C_DIM}" "${desc}" "${C_RESET}"
+				printf '\r\033[K    %-*s %s%s%s\n' "${lw}" "${label}" "${C_DIM}" "${desc}" "${C_RESET}"
 			fi
 		done
-		printf '  %sarrows move | Enter select | number jumps | q back%s' "${C_DIM}" "${C_RESET}"
+		printf '\r\033[K  %s%s%s' "${C_DIM}" "${hint}" "${C_RESET}"
 		IFS= read -rsn1 key || { MENU_SEL=-1; break; }
 		case "${key}" in
 		$'\033')
@@ -269,9 +395,12 @@ menu_select() {
 			;;
 		q | Q) MENU_SEL=-1; break ;;
 		esac
-		printf '\033[%dA' "$((n + 1))"
+		# the cursor sits at the end of the hint row; the n item rows are above it
+		printf '\033[%dA' "${n}"
 	done
-	printf '\e[?25h\n'
+	# leave the cursor where the block started, with the block erased, so the
+	# caller's output begins where the menu was instead of below a stale copy
+	printf '\033[%dA\r\033[J\e[?25h' "${n}"
 	return 0
 }
 
@@ -564,7 +693,7 @@ cert_health() {
 			bad "the certificate expires in $(day_count $((seconds / 86400))), but automatic renewal was due ${ago}; renewal is not keeping up"
 			problems=$((problems + 1))
 		elif [[ "${renew_left}" =~ ^-?[0-9]+$ ]]; then
-			ok "certificate valid for $(more_days $((seconds / 86400))); automatic renewal is due with $((renew_left / 3600)) hours left"
+			ok "certificate valid for $(more_days $((seconds / 86400))); automatic renewal is due, $((renew_left / 3600))h left"
 		else
 			ok "certificate valid for $(more_days $((seconds / 86400)))"
 		fi
@@ -715,7 +844,8 @@ dashboard() {
 	fi
 
 	panel_open "Relay"
-	panel_kv "Version" "${label} ${C_DIM}installer ${version:-unknown} · installed $(info_value INSTALLED_AT)${C_RESET}"
+	panel_kv "Version" "${label}"
+	panel_kv "Installed" "$(info_value INSTALLED_AT) ${C_DIM}installer ${version:-unknown}${C_RESET}"
 	panel_kv "Mode" "${mode:-unknown}"
 	panel_kv "Public address" "${host:-unknown}"
 	panel_kv "Policy" "$(policy_sentence)"
@@ -859,15 +989,20 @@ service_status() {
 	panel_close
 }
 
+# choose_unit sets CHOSEN_UNIT. It reports the choice through a variable, not
+# through stdout: a menu draws to stdout and reads keys from the terminal, so
+# calling it in $(...) would hand the menu a pipe instead of a terminal.
+CHOSEN_UNIT=""
 choose_unit() {
 	local u
 	local -a items=()
+	CHOSEN_UNIT=""
 	for u in "${UNITS[@]}"; do
 		items+=("$(unit_short "${u}")|$(badge "$(unit_state "${u}")") ${u}")
 	done
 	menu_select "Which service?" "${items[@]}" || return 1
 	((MENU_SEL >= 0)) || return 1
-	printf '%s' "${UNITS[MENU_SEL]}"
+	CHOSEN_UNIT="${UNITS[MENU_SEL]}"
 }
 
 service_action() { # service_action UNIT ACTION
@@ -929,7 +1064,8 @@ service_menu() {
 	service_status
 	say ""
 	local u action state
-	u="$(choose_unit)" || return 0
+	choose_unit || return 0
+	u="${CHOSEN_UNIT}"
 	say ""
 	state="$(unit_state "${u}")"
 	local -a actions=("Status|the unit's current state and recent output" "Restart|stop and start the unit")
@@ -1058,7 +1194,12 @@ policy_show() {
 		warn "policy files are missing: ${DOMAINS_FILE} and ${POLICY_FILE}"
 		return 0
 	fi
-	printf '  %-58s %-8s %s\n' "HOST" "MATCH" "PORTS"
+	# the host column is measured, not fixed: the longest Discord host plus the
+	# match and port columns has to fit the terminal it is printed on
+	local hw
+	hw=$(( $(ui_columns) - 27 ))
+	((hw < 30)) && hw=30
+	printf '  %-*s %-8s %s\n' "${hw}" "HOST" "MATCH" "PORTS"
 	hr
 	local host ports match entry
 	while IFS= read -r entry; do
@@ -1074,7 +1215,7 @@ policy_show() {
 			host="${entry}"
 		fi
 		ports="$(awk -v h="${entry}" '$1 == h { $1=""; sub(/^ +/, ""); print }' "${POLICY_FILE}" 2>/dev/null)"
-		printf '  %-58s %-8s %s\n' "${host}" "${match}" "${ports:-<missing>}"
+		printf '  %-*s %-8s %s\n' "${hw}" "${host}" "${match}" "${ports:-<missing>}"
 	done <"${DOMAINS_FILE}"
 	hr
 	say "  exact  = that host name only"
@@ -1739,7 +1880,7 @@ limits_show() {
 	printf '    %-38s %s\n' "TURN allocations per credential" "$(limits_turn_value user-quota)"
 	printf '    %-38s %s\n' "TURN allocations in total" "$(limits_turn_value total-quota)"
 	printf '    %-38s %s\n' "TURN per-session ceiling (bytes/s)" "$(limits_turn_value max-bps)"
-	printf '    %-38s %s\n' "TURN relay capacity (bytes/s, 0=no ceiling)" "$(limits_turn_value bps-capacity)"
+	printf '    %-38s %s\n' "TURN relay capacity (bytes/s)" "$(limits_turn_value bps-capacity)${C_DIM} (0 = no ceiling)${C_RESET}"
 	say ""
 	say "  Traffic shaping"
 	printf '    %-38s %s\n' "$(limits_label TC_MAX_CLIENTS)" "$(limits_read TC_MAX_CLIENTS)"
@@ -2029,7 +2170,7 @@ limits_menu() {
 			"TURN bandwidth|download and upload per client IP"
 			"API request limits|per-client-IP and global token buckets"
 			"Proxy connections|concurrent connections per client IP"
-			"TURN quotas|allocations per credential, in total and per session"
+			"TURN quotas|allocations per credential, total and session"
 			"Disable bandwidth limits|stage 0 in all four directions"
 			"Apply staged changes|validate, write, restart and verify"
 			"Discard staged changes|drop the pending copy"
@@ -2549,7 +2690,7 @@ menu() {
 }
 
 policy_menu() {
-	heading "Domain policy"
+	# policy_show prints the heading; a second one here would print it twice
 	policy_show
 	say ""
 	local -a items=(
