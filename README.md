@@ -322,22 +322,28 @@ sudo pishcord-relay
 ```
 
 ```text
-  ╭──────────────────────────────────────────────────────╮
-  │                                                      │
-  │                    Pishcord-relay                     │
-  │                      Management                      │
-  │                                                      │
-  ├──────────────────────────────────────────────────────┤
-  │                                                      │
-  │  1. Dashboard          6. TLS certificates           │
-  │  2. Services           7. Diagnostics                │
-  │  3. Network            8. Update                     │
-  │  4. Domain policy      9. Repair                     │
-  │  5. Firewall           10. Uninstall                 │
-  │                                                      │
-  │  0. Exit                                             │
-  ╰──────────────────────────────────────────────────────╯
+  ● running api   ● running squid   ● running coturn
+  certificate 6 days left   renewal check Thu 2026-12-03 12:14:55 UTC
+
+  Menu
+
+  › Dashboard              relay state, endpoints, certificate and resources
+    Services               start, stop, restart, logs and unit checks
+    Network                addresses, the API port and the firewall
+    Domain policy          destinations the proxy may reach
+    Certificates           certificate, deployment and automatic renewal
+    Limits & performance   bandwidth, request rate and quotas
+    Diagnostics            health checks and the verification suite
+    Update                 install another release
+    Repair                 fix permissions, units and the renewal timer
+    Uninstall              remove Pishcord-relay
+    Exit                   leave the console
+  arrows move | Enter select | number jumps | q back
 ```
+
+The status line is drawn from the live system, and every screen is grouped into
+labelled panels rather than one long list of fields. `Dashboard` shows the same
+information in full.
 
 Every menu entry is also a subcommand, for scripts and headless use:
 
@@ -345,6 +351,7 @@ Every menu entry is also a subcommand, for scripts and headless use:
 |---|---|
 | `pishcord-relay dashboard` | Services, certificate, endpoints, listeners, load, policy state |
 | `pishcord-relay network` | Addresses, files, policy validity, and the document clients receive |
+| `pishcord-relay network clients` | Established proxy and TURN-TLS connections grouped by client address |
 | `pishcord-relay services status` | The three relay units and the renewal timer |
 | `pishcord-relay services restart pishcord-relay-squid.service` | Restart one unit |
 | `pishcord-relay policy show` | Every destination with its match type and ports |

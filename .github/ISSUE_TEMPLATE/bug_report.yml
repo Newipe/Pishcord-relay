@@ -1,0 +1,84 @@
+name: Bug report
+description: Something in the installer, the relay or the management console is not working.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. The checks below usually
+        explain what happened in one round trip, so please include their output.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what the relay did instead.
+      placeholder: |
+        The proxy answers 403 for discord.com after I added it to the policy.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics output
+      description: |
+        Paste the output of `sudo pishcord-relay diagnostics`. Remove hostnames
+        and addresses you would rather not publish; the problem is usually
+        visible without them.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce
+      description: The commands or clicks that lead to the problem.
+      placeholder: |
+        1. sudo pishcord-relay policy add
+        2. choose suffix, add cdn.example.com on 443
+        3. curl -x https://relay.example.com:443 https://cdn.example.com
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Installed version
+      description: The release from `sudo pishcord-relay dashboard`, for example v1.1.0.
+      placeholder: v1.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-mode
+    attributes:
+      label: Certificate mode
+      options:
+        - Domain name
+        - Public IPv4 address
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Server
+      description: Distribution and version, for example Debian 12 on amd64.
+      placeholder: Debian 12, amd64
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        `journalctl -u pishcord-relay-squid -n 50 --no-pager`,
+        `journalctl -u pishcord-relay-coturn -n 50 --no-pager` or
+        `journalctl -u pishcord-relay-api -n 50 --no-pager`.
+      render: text
+    validations:
+      required: false

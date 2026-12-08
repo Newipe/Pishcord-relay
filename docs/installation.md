@@ -194,6 +194,18 @@ sudo pishcord-relay          # management console
 curl -sS https://relay.example.com:8443/network-config | python3 -m json.tool
 ```
 
+The console opens on a status line (services, certificate, next renewal check)
+and one menu. Move with the arrow keys, choose with Enter, and press `q` to
+leave a submenu. Every entry also has a subcommand — `dashboard`, `services`,
+`network`, `policy`, `cert`, `limits`, `diagnostics`, `update`, `repair`,
+`uninstall` — so the same screens work from a script:
+
+```bash
+sudo pishcord-relay dashboard        # services, certificate, endpoints, load
+sudo pishcord-relay cert status      # validity, lifetime and renewal timer
+sudo pishcord-relay diagnostics      # every check, with a pass/fail summary
+```
+
 To upgrade later, run `sudo pishcord-relay update` (or the one-line installer); the
 updater downloads and verifies the new release and rolls back the executables if
 the service does not start. Configuration, certificates and policy are untouched.

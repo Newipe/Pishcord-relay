@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an improvement to the relay, the installer or the console.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pishcord-relay deliberately stays small: an HTTPS CONNECT proxy with a
+        server-side destination policy, a TURN relay, and the endpoint that
+        describes them. Improvements that keep that shape are the easiest to
+        accept.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What is awkward or missing today, and who it affects.
+      placeholder: |
+        Adding several destinations at once means answering the same prompts
+        for each one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: The behaviour you have in mind, including what a user would type.
+      placeholder: |
+        `pishcord-relay policy add --file hosts.txt` to add a list and validate it
+        once.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Existing commands, configuration edits or scripts that nearly work.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This keeps the existing proxy, TURN relay and API contract unchanged.
+        - label: I am willing to open a pull request for this.
