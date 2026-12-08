@@ -52,29 +52,227 @@ readonly LIMIT_KEYS=(PROXY_UPLOAD_LIMIT_MBIT PROXY_DOWNLOAD_LIMIT_MBIT TURN_UPLO
 LAST_POLICY_BACKUP=""
 
 # --- Output -----------------------------------------------------------------
+# One visual language for every screen: the same indent (two columns), the
+# same glyphs, one accent colour for structure and green/yellow/red only for
+# state. Colour is dropped when output is not a terminal or NO_COLOR is set,
+# and the box glyphs fall back to ASCII outside a UTF-8 locale, so a piped run
+# and a minimal console stay readable.
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
 	C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m'
 	C_CYAN=$'\033[36m' C_GREEN=$'\033[32m' C_RED=$'\033[31m' C_YELLOW=$'\033[33m'
 else
 	C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_RED="" C_YELLOW=""
 fi
+C_ACC="${C_CYAN}"
+
+# A menu hides the cursor while it redraws. If the console is interrupted (Ctrl+C
+# in a submenu, a closed SSH session) the shell exits without drawing it again,
+# so restore it on the way out rather than leaving the terminal without one.
+if [[ -t 1 ]]; then
+	trap 'printf "\033[?25h"' EXIT
+fi
+
+UI_UTF8=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+*UTF-8* | *utf8* | *UTF8*) UI_UTF8=1 ;;
+esac
+if ((UI_UTF8)); then
+	G_OK="✓" G_BAD="✗" G_WARN="!" G_DOT="●" G_RING="○" G_PTR="›"
+	G_H="─" G_V="│" G_TL="╭" G_TR="╮" G_BL="╰" G_BR="╯" G_ML="├" G_MR="┤"
+else
+	G_OK="[ok]" G_BAD="[x]" G_WARN="!" G_DOT="*" G_RING="o" G_PTR=">"
+	G_H="-" G_V="|" G_TL="+" G_TR="+" G_BL="+" G_BR="+" G_ML="+" G_MR="+"
+fi
 
 say() { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 dim() { printf '  %s%s%s\n' "${C_DIM}" "$*" "${C_RESET}"; }
-ok() { printf '  %s✓%s %s\n' "${C_GREEN}" "${C_RESET}" "$*"; }
-warn() { printf '  %s!%s %s\n' "${C_YELLOW}" "${C_RESET}" "$*" >&2; }
-bad() { printf '  %s✗%s %s\n' "${C_RED}" "${C_RESET}" "$*" >&2; }
+ok() { printf '  %s%s%s %s\n' "${C_GREEN}" "${G_OK}" "${C_RESET}" "$*"; }
+warn() { printf '  %s%s%s %s\n' "${C_YELLOW}" "${G_WARN}" "${C_RESET}" "$*" >&2; }
+bad() { printf '  %s%s%s %s\n' "${C_RED}" "${G_BAD}" "${C_RESET}" "$*" >&2; }
 die() {
-	printf '\n  %s✗ %s%s\n\n' "${C_RED}" "$*" "${C_RESET}" >&2
+	printf '\n  %s%s %s%s\n\n' "${C_RED}" "${G_BAD}" "$*" "${C_RESET}" >&2
 	exit 1
 }
 
-hr() { printf '  %s\n' "────────────────────────────────────────────────────────"; }
+# --- Layout primitives ------------------------------------------------------
+# Widths are measured, never hand-counted, so a renamed label or a narrower
+# terminal can never push a border out of line.
+ui_columns() {
+	local cols="${COLUMNS:-}"
+	[[ "${cols}" =~ ^[0-9]+$ ]] || cols="$(tput cols 2>/dev/null || echo 80)"
+	[[ "${cols}" =~ ^[0-9]+$ ]] || cols=80
+	printf '%s' "${cols}"
+}
+
+# ui_width is the inner width of a panel: the terminal minus the two-column
+# indent and the two border columns, capped so lines stay readable on a wide
+# screen and floored so they stay usable on a narrow one.
+ui_width() {
+	local w=$(( $(ui_columns) - 6 ))
+	((w > 74)) && w=74
+	((w < 46)) && w=46
+	printf '%s' "${w}"
+}
+
+strip_ansi() { printf '%s' "${1-}" | sed $'s/\033\\[[0-9;]*m//g'; }
+vis_len() {
+	local plain
+	plain="$(strip_ansi "${1-}")"
+	printf '%s' "${#plain}"
+}
+
+rule_line() {
+	local n="${1:-$(ui_width)}" out=""
+	while ((n-- > 0)); do out+="${G_H}"; done
+	printf '%s' "${out}"
+}
+
+hr() { printf '  %s%s%s\n' "${C_DIM}" "$(rule_line $(( $(ui_width) + 2 )))" "${C_RESET}"; }
+
 heading() {
-	say ""
-	printf '  %s%s%s\n' "${C_BOLD}${C_CYAN}" "$*" "${C_RESET}"
+	local title="$*"
+	printf '\n  %sPishcord-relay%s %s%s%s%s%s\n' \
+		"${C_DIM}" "${C_RESET}" "${C_DIM}${G_PTR} ${C_RESET}" \
+		"${C_BOLD}${C_ACC}" "${title}" "${C_RESET}" ""
 	hr
+}
+
+# panel_open starts a titled box; panel_text/panel_kv fill it and panel_close
+# ends it. Text may contain colour; padding is measured on the visible width.
+panel_open() {
+	local title="${1:-}" w pad
+	w="$(ui_width)"
+	if [[ -n "${title}" ]]; then
+		pad=$((w - ${#title} - 1))
+		((pad < 0)) && pad=0
+		printf '  %s%s%s %s%s%s %s%s%s%s%s\n' \
+			"${C_DIM}" "${G_TL}" "${G_H}" "${C_RESET}" \
+			"${C_BOLD}${C_ACC}" "${title}" "${C_RESET}" \
+			"${C_DIM}" "$(rule_line "${pad}")" "${G_TR}" "${C_RESET}"
+	else
+		printf '  %s%s%s%s%s\n' "${C_DIM}" "${G_TL}" "$(rule_line $((w + 2)))" "${G_TR}" "${C_RESET}"
+	fi
+}
+panel_rule() { printf '  %s%s%s%s%s\n' "${C_DIM}" "${G_ML}" "$(rule_line $(( $(ui_width) + 2 )))" "${G_MR}" "${C_RESET}"; }
+panel_close() { printf '  %s%s%s%s%s\n' "${C_DIM}" "${G_BL}" "$(rule_line $(( $(ui_width) + 2 )))" "${G_BR}" "${C_RESET}"; }
+panel_text() {
+	local text="${1-}" w pad
+	w="$(ui_width)"
+	pad=$((w - $(vis_len "${text}")))
+	((pad < 0)) && pad=0
+	printf '  %s%s%s %s%*s %s%s%s\n' "${C_DIM}" "${G_V}" "${C_RESET}" "${text}" "${pad}" "" "${C_DIM}" "${G_V}" "${C_RESET}"
+}
+panel_kv() { # panel_kv KEY VALUE [KEY WIDTH]
+	local key="$1" value="${2-}" kw="${3:-20}" pad
+	pad=$((kw - ${#key}))
+	((pad < 0)) && pad=0
+	panel_text "$(printf '%s%*s  %s' "${key}" "${pad}" "" "${value}")"
+}
+
+# badge maps a unit state to a short, coloured word.
+badge() {
+	case "$1" in
+	active) printf '%s%s running%s' "${C_GREEN}" "${G_DOT}" "${C_RESET}" ;;
+	failed) printf '%s%s failed%s' "${C_RED}" "${G_DOT}" "${C_RESET}" ;;
+	inactive) printf '%s%s stopped%s' "${C_YELLOW}" "${G_RING}" "${C_RESET}" ;;
+	*) printf '%s%s not installed%s' "${C_DIM}" "${G_RING}" "${C_RESET}" ;;
+	esac
+}
+
+# format_duration turns a number of seconds into 3d 4h, 4h 12m or 12m.
+format_duration() {
+	local s="${1:-0}"
+	[[ "${s}" =~ ^[0-9]+$ ]] || { printf '%s' "-"; return; }
+	if ((s >= 86400)); then
+		printf '%s' "$((s / 86400))d $(((s % 86400) / 3600))h"
+	elif ((s >= 3600)); then
+		printf '%s' "$((s / 3600))h $(((s % 3600) / 60))m"
+	elif ((s >= 60)); then
+		printf '%s' "$((s / 60))m"
+	else
+		printf '%s' "${s}s"
+	fi
+}
+
+# unit_uptime prints how long a unit has been continuously active.
+unit_uptime() {
+	local since now
+	since="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null || true)"
+	[[ "${since}" =~ ^[0-9]+$ ]] || return 1
+	now="$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)"
+	[[ "${now}" =~ ^[0-9]+$ ]] || return 1
+	format_duration $(( (now - since / 1000000) ))
+}
+
+# menu_select renders an arrow-key menu; every entry may carry a description
+# after a '|'. Digits, j/k and Enter work too, q goes back, and without a
+# terminal the same list is shown with a numbered prompt on stdin.
+MENU_SEL=-1
+menu_select() {
+	local title="$1"
+	shift
+	local -a items=("$@")
+	local n=${#items[@]} sel=0 i key k2 label desc
+	((n > 0)) || return 1
+
+	if [[ ! -t 0 || ! -t 1 ]]; then
+		panel_open "${title}"
+		for ((i = 0; i < n; i++)); do
+			label="${items[i]%%|*}"
+			panel_text "$(printf '%2d. %s' $((i + 1)) "${label}")"
+		done
+		panel_close
+		printf '  Select an option: '
+		read -r key || return 1
+		[[ "${key}" == "q" || "${key}" == "Q" ]] && return 1
+		[[ "${key}" =~ ^[0-9]+$ ]] && ((key >= 1 && key <= n)) || {
+			warn "invalid selection"
+			return 1
+		}
+		MENU_SEL=$((key - 1))
+		return 0
+	fi
+
+	printf '  %s%s%s\n\n' "${C_BOLD}${C_ACC}" "${title}" "${C_RESET}"
+	printf '\e[?25l'
+	while :; do
+		for ((i = 0; i < n; i++)); do
+			label="${items[i]%%|*}"
+			desc=""
+			[[ "${items[i]}" == *'|'* ]] && desc="${items[i]#*|}"
+			if ((i == sel)); then
+				printf '\033[K  %s%s%s %s%-22s%s %s%s%s\n' "${C_ACC}${C_BOLD}" "${G_PTR}" "${C_RESET}" \
+					"${C_BOLD}" "${label}" "${C_RESET}" "${C_DIM}" "${desc}" "${C_RESET}"
+			else
+				printf '\033[K    %-22s %s%s%s\n' "${label}" "${C_DIM}" "${desc}" "${C_RESET}"
+			fi
+		done
+		printf '  %sarrows move | Enter select | number jumps | q back%s' "${C_DIM}" "${C_RESET}"
+		IFS= read -rsn1 key || { MENU_SEL=-1; break; }
+		case "${key}" in
+		$'\033')
+			k2=""
+			IFS= read -rsn2 -t 0.05 k2 || true
+			case "${k2}" in
+			'[A') sel=$(((sel + n - 1) % n)) ;;
+			'[B') sel=$(((sel + 1) % n)) ;;
+			'') MENU_SEL=-1; break ;;
+			esac
+			;;
+		k | K) sel=$(((sel + n - 1) % n)) ;;
+		j | J) sel=$(((sel + 1) % n)) ;;
+		'') MENU_SEL="${sel}"; break ;;
+		[1-9])
+			i=$((key - 1))
+			if ((i < n)); then MENU_SEL="${i}"; break; fi
+			;;
+		q | Q) MENU_SEL=-1; break ;;
+		esac
+		printf '\033[%dA' "$((n + 1))"
+	done
+	printf '\e[?25h\n'
+	return 0
 }
 
 need_root() {
@@ -97,15 +295,6 @@ unit_state() { # unit_state UNIT -> active|inactive|failed|unknown
 unit_short() { # unit_short UNIT -> api|squid|coturn|timer
 	local s="${1#pishcord-relay-}"
 	printf '%s' "${s%.service}"
-}
-
-state_glyph() { # state_glyph STATE -> coloured short status
-	case "$1" in
-	active) printf '%s● running%s' "${C_GREEN}" "${C_RESET}" ;;
-	failed) printf '%s● failed%s' "${C_RED}" "${C_RESET}" ;;
-	inactive) printf '%s● stopped%s' "${C_YELLOW}" "${C_RESET}" ;;
-	*) printf '%s● not installed%s' "${C_DIM}" "${C_RESET}" ;;
-	esac
 }
 
 # config_value KEY prints a value from config.env without sourcing it, so a
@@ -152,7 +341,7 @@ confirm() { # confirm PROMPT [default-yes]
 
 pause() {
 	[[ -t 0 ]] || return 0
-	printf '\n  Press Enter to return to the menu... '
+	printf '\n  %sPress Enter to return%s ' "${C_DIM}" "${C_RESET}"
 	read -r _
 }
 
@@ -201,6 +390,26 @@ cert_renew_seconds_left() {
 		printf '%s' $((lifetime / 2))
 	else
 		printf '%s' $((lifetime / 3))
+	fi
+}
+
+# day_count prints "1 day" or "N days" for a whole number of days, so a
+# message never says "1 days".
+day_count() {
+	if [[ "${1:-0}" == "1" ]]; then
+		printf '1 day'
+	else
+		printf '%s days' "${1:-0}"
+	fi
+}
+
+# more_days is the same phrase in the "5 more days" word order used when
+# reporting how long a certificate stays valid.
+more_days() {
+	if [[ "${1:-0}" == "1" ]]; then
+		printf '1 more day'
+	else
+		printf '%s more days' "${1:-0}"
 	fi
 }
 
@@ -341,17 +550,23 @@ cert_health() {
 	renew_left="$(cert_renew_seconds_left || echo "")"
 	if [[ "${seconds}" =~ ^-?[0-9]+$ ]]; then
 		if ((seconds < 0)); then
-			bad "the certificate expired $((-seconds / 86400)) days ago"
+			bad "the certificate expired $(day_count $((-seconds / 86400))) ago"
 			problems=$((problems + 1))
 		elif [[ "${renew_left}" =~ ^-?[0-9]+$ ]] &&
 			((seconds < renew_left + CERT_RENEWAL_GRACE)); then
 			overdue=$((renew_left + CERT_RENEWAL_GRACE - seconds))
-			bad "the certificate expires in $((seconds / 86400)) days, but automatic renewal was due $((overdue / 86400)) days $(((overdue % 86400) / 3600)) hours ago; renewal is not keeping up"
+			local ago
+			if ((overdue >= 86400)); then
+				ago="$(day_count $((overdue / 86400))) $(((overdue % 86400) / 3600)) hours ago"
+			else
+				ago="$((overdue / 3600)) hours ago"
+			fi
+			bad "the certificate expires in $(day_count $((seconds / 86400))), but automatic renewal was due ${ago}; renewal is not keeping up"
 			problems=$((problems + 1))
 		elif [[ "${renew_left}" =~ ^-?[0-9]+$ ]]; then
-			ok "certificate valid for $((seconds / 86400)) more days; automatic renewal is due with $((renew_left / 3600)) hours left"
+			ok "certificate valid for $(more_days $((seconds / 86400))); automatic renewal is due with $((renew_left / 3600)) hours left"
 		else
-			ok "certificate valid for $((seconds / 86400)) more days"
+			ok "certificate valid for $(more_days $((seconds / 86400)))"
 		fi
 	fi
 
@@ -474,97 +689,125 @@ api_port_conflict() {
 
 # --- Dashboard --------------------------------------------------------------
 dashboard() {
-	local state days host mode version release next renew_problem
+	local state days host mode version release next renew_problem u uptime ports p turn label
 	heading "Dashboard"
 
-	# Installation
-	if installed; then
-		version="$(info_value INSTALLER_VERSION)"
-		release="$(info_value RELEASE_VERSION)"
-		local installed_at label
-		installed_at="$(info_value INSTALLED_AT)"
-		if [[ -n "${release}" && "${release}" != "unknown" ]]; then
-			label="release ${release} (installer ${version:-unknown}) installed ${installed_at}"
-		elif [[ -n "${version}" ]]; then
-			label="v${version} installed ${installed_at}"
-		else
-			label="present"
-		fi
-		printf '  %-22s %s\n' "Installation" "${label}"
-	else
-		printf '  %-22s %snot installed%s\n' "Installation" "${C_RED}" "${C_RESET}"
-		printf '\n  Run the one-line installer from the README, or `%s repair`.\n' "${PROGRAM}"
+	if ! installed; then
+		panel_open "Installation"
+		panel_text "Pishcord-relay is not installed on this server."
+		panel_close
+		say ""
+		info "Run the one-line installer from the README, or '${PROGRAM} repair'."
 		return 0
 	fi
 
+	version="$(info_value INSTALLER_VERSION)"
+	release="$(info_value RELEASE_VERSION)"
 	mode="$(info_value MODE)"
 	host="$(info_value PUBLIC_HOST)"
 	[[ -n "${host}" ]] || host="$(config_value HTTPS_PROXY_URL | sed -E 's#^https?://##; s#:[0-9]+$##')"
-	printf '  %-22s %s\n' "Mode" "${mode:-unknown}"
-	printf '  %-22s %s\n' "Public address" "${host:-unknown}"
+	if [[ -n "${release}" && "${release}" != "unknown" ]]; then
+		label="${release}"
+	elif [[ -n "${version}" ]]; then
+		label="v${version}"
+	else
+		label="unknown"
+	fi
+
+	panel_open "Relay"
+	panel_kv "Version" "${label} ${C_DIM}installer ${version:-unknown} · installed $(info_value INSTALLED_AT)${C_RESET}"
+	panel_kv "Mode" "${mode:-unknown}"
+	panel_kv "Public address" "${host:-unknown}"
+	panel_kv "Policy" "$(policy_sentence)"
+	panel_close
 
 	say ""
-	printf '  %-22s ' "Services"
-	local first=1 u
+	panel_open "Services"
 	for u in "${UNITS[@]}"; do
 		state="$(unit_state "${u}")"
-		((first)) || printf '   '
-		first=0
-		printf '%s %s' "$(state_glyph "${state}")" "$(unit_short "${u}")"
+		uptime=""
+		if [[ "${state}" == "active" ]]; then
+			uptime="$(unit_uptime "${u}" 2>/dev/null || true)"
+			[[ -n "${uptime}" ]] && uptime=" ${C_DIM}up ${uptime}${C_RESET}"
+		fi
+		panel_kv "$(unit_short "${u}")" "$(badge "${state}")${uptime}"
 	done
-	printf '\n'
-	printf '  %-22s %s %s\n' "Renewal timer" "$(state_glyph "$(unit_state "${RENEW_TIMER}")")" "${RENEW_TIMER}"
+	panel_rule
 	if renew_problem="$(renew_timer_problem)"; then
-		printf '  %-22s %sno execution scheduled — run repair%s\n' "" "${C_RED}" "${C_RESET}"
+		panel_kv "renewal" "${C_RED}${G_BAD} ${renew_problem}${C_RESET}"
+		panel_kv "" "${C_DIM}reschedule it from Repair${C_RESET}"
 	elif next="$(renew_timer_next_elapse)"; then
-		printf '  %-22s %s\n' "" "next check ${next}"
+		panel_kv "renewal" "${C_GREEN}${G_DOT}${C_RESET} next check ${next}"
 	fi
+	panel_close
 
-	# Certificate
 	say ""
+	panel_open "Certificate"
 	if [[ -r "${TLS_DIR}/fullchain.pem" ]]; then
 		days="$(cert_days_left || echo "?")"
-		printf '  %-22s %s\n' "Certificate" "$(cert_field -subject | sed 's/^subject=//')"
-		printf '  %-22s %s\n' "Issuer" "$(cert_field -issuer | sed 's/^issuer=//')"
-		printf '  %-22s %s\n' "Expires" "$(cert_field -enddate | cut -d= -f2) (${days} days)"
+		local renew_left subject dayword="days"
+		renew_left="$(cert_renew_seconds_left || echo "")"
+		[[ "${days}" == "1" ]] && dayword="day"
+		subject="$(cert_field -subject | sed 's/^subject=//')"
+		[[ -n "${subject}" ]] && panel_kv "Subject" "${subject}"
+		panel_kv "Issuer" "$(cert_field -issuer | sed 's/^issuer=//')"
+		panel_kv "Expires" "$(cert_field -enddate | cut -d= -f2) ${C_DIM}(${days} ${dayword})${C_RESET}"
+		if [[ "${renew_left}" =~ ^[0-9]+$ && "${days}" =~ ^[0-9]+$ ]] &&
+			((days * 86400 < renew_left + CERT_RENEWAL_GRACE)); then
+			panel_kv "Automatic renewal" "${C_YELLOW}${G_WARN} due; not renewed yet${C_RESET}"
+		else
+			panel_kv "Automatic renewal" "${C_GREEN}${G_OK}${C_RESET} on schedule ${C_DIM}(timer below)${C_RESET}"
+		fi
 	else
-		printf '  %-22s %smissing%s\n' "Certificate" "${C_RED}" "${C_RESET}"
+		panel_kv "Certificate" "${C_RED}${G_BAD} missing ${TLS_DIR}/fullchain.pem${C_RESET}"
+		panel_kv "" "${C_DIM}run repair or re-run the installer${C_RESET}"
 	fi
+	panel_close
 
-	# Network endpoints
 	say ""
-	printf '  %-22s %s\n' "HTTPS proxy" "$(proxy_url)"
-	printf '  %-22s %s\n' "Network config" "$(api_url)"
-	printf '  %-22s %s\n' "Network config port" "$(api_port)"
-	local turn
+	panel_open "Endpoints"
+	panel_kv "HTTPS proxy" "$(proxy_url)"
+	panel_kv "Network config" "$(api_url)"
+	panel_kv "Network config port" "$(api_port)"
 	turn="$(turn_urls)"
-	printf '  %-22s %s\n' "TURN" "${turn:-unknown}"
-
-	# Listeners
-	say ""
-	printf '  %-22s ' "Listening"
-	local ports="" p
+	panel_kv "TURN" "${turn%%,*}"
+	[[ "${turn}" == *,* ]] && panel_kv "" "${turn#*,}"
+	ports=""
 	for p in "$(url_port PROXY)" "$(url_port API)" 3478 5349; do
 		if ss -Hltn "( sport = :${p} )" 2>/dev/null | grep -q . || ss -Hlun "( sport = :${p} )" 2>/dev/null | grep -q .; then
 			ports+="${p} "
 		fi
 	done
-	printf '%s\n' "${ports:-none found}"
-	printf '  %-22s %s\n' "Open tunnels" "$(active_tunnels)"
+	panel_kv "Listening" "${ports:-${C_YELLOW}${G_WARN}${C_RESET} none of the relay ports answered}"
+	panel_kv "Connections" "proxy $(established_count "$(url_port PROXY)") · TURN $(established_count 5349) TCP"
+	panel_kv "Open tunnels" "$(active_tunnels)"
+	panel_close
 
-	# Resources
 	say ""
-	printf '  %-22s %s\n' "Load (1m/5m/15m)" "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo n/a)"
-	printf '  %-22s %s\n' "Memory" "$(free -h 2>/dev/null | awk '/^Mem:/{printf "%s used of %s", $3, $2}' || echo n/a)"
-	printf '  %-22s %s\n' "Disk (/)" "$(df -h / 2>/dev/null | awk 'NR==2{printf "%s used of %s (%s)", $3, $2, $5}' || echo n/a)"
-	printf '  %-22s %s\n' "Policy" "$(policy_sentence)"
+	panel_open "Resources"
+	panel_kv "Load (1/5/15)" "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo n/a)"
+	panel_kv "Memory" "$(free -h 2>/dev/null | awk '/^Mem:/{printf "%s used of %s", $3, $2}' || echo n/a)"
+	panel_kv "Disk (/)" "$(df -h / 2>/dev/null | awk 'NR==2{printf "%s used of %s (%s)", $3, $2, $5}' || echo n/a)"
+	panel_close
+}
+
+# established_count counts established TCP sockets whose local port is one of
+# the given ports. It is a count of live connections, not of clients: one client
+# can hold several.
+established_count() {
+	local p n total=0
+	for p in "$@"; do
+		n="$(ss -Htn state established "( sport = :${p} )" 2>/dev/null | wc -l | tr -d ' ')"
+		[[ "${n}" =~ ^[0-9]+$ ]] && total=$((total + n))
+	done
+	printf '%s' "${total}"
 }
 
 active_tunnels() {
 	# Established TCP connections on the proxy port, excluding the local test
 	# connections the API itself makes.
 	local n
-	n="$(ss -Htn state established "( sport = :443 )" 2>/dev/null | wc -l | tr -d ' ')" || n=""
+	n="$(ss -Htn state established "( sport = :$(url_port PROXY) )" 2>/dev/null | wc -l | tr -d ' ')" || n=""
 	if [[ -z "${n}" ]]; then
 		printf 'n/a'
 	elif [[ "${n}" == "0" ]]; then
@@ -587,38 +830,44 @@ policy_sentence() {
 
 # --- Services ---------------------------------------------------------------
 service_status() {
-	local u
-	for u in "${UNITS[@]}" "${RENEW_TIMER}"; do
-		local state desc
+	local u state uptime next
+	panel_open "Relay units"
+	for u in "${UNITS[@]}"; do
 		state="$(unit_state "${u}")"
-		desc="$(systemctl show -p Description --value "${u}" 2>/dev/null || true)"
 		if ! unit_exists "${u}"; then
-			printf '  %-28s %s\n' "${u}" "not installed"
+			panel_kv "${u}" "${C_DIM}${G_RING} not installed${C_RESET}" 38
 			continue
 		fi
-		printf '  %-28s %-18s %s\n' "${u}" "$(state_glyph "${state}")" "${desc}"
+		uptime=""
+		if [[ "${state}" == "active" ]]; then
+			uptime="$(unit_uptime "${u}" 2>/dev/null || true)"
+			[[ -n "${uptime}" ]] && uptime=" ${C_DIM}up ${uptime}${C_RESET}"
+		fi
+		panel_kv "${u}" "$(badge "${state}")${uptime}" 38
 	done
-	if [[ "$(unit_state "${RENEW_TIMER}")" == "active" ]]; then
-		printf '\n  Next renewal check: %s\n' "$(systemctl list-timers --all "${RENEW_TIMER}" --no-pager 2>/dev/null | awk 'NR==2{print $1, $2, $3}')"
+	panel_rule
+	state="$(unit_state "${RENEW_TIMER}")"
+	next="$(renew_timer_next_elapse 2>/dev/null || true)"
+	if ! unit_exists "${RENEW_TIMER}"; then
+		panel_kv "${RENEW_TIMER}" "${C_DIM}${G_RING} not installed${C_RESET}" 38
+	elif [[ -n "${next}" ]]; then
+		panel_kv "${RENEW_TIMER}" "$(badge "${state}")" 38
+		panel_kv "next run" "${C_DIM}${next}${C_RESET}" 8
+	else
+		panel_kv "${RENEW_TIMER}" "${C_RED}${G_BAD} active but nothing scheduled${C_RESET}" 38
 	fi
+	panel_close
 }
 
 choose_unit() {
-	local i=1 u
-	say ""
+	local u
+	local -a items=()
 	for u in "${UNITS[@]}"; do
-		printf '  %d. %-28s %s\n' "${i}" "${u}" "$(state_glyph "$(unit_state "${u}")")"
-		i=$((i + 1))
+		items+=("$(unit_short "${u}")|$(badge "$(unit_state "${u}")") ${u}")
 	done
-	printf '  0. Back\n\n  Select a service: '
-	local choice
-	read -r choice
-	[[ "${choice}" == "0" ]] && return 1
-	[[ "${choice}" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#UNITS[@]})) || {
-		warn "invalid selection"
-		return 1
-	}
-	printf '%s' "${UNITS[$((choice - 1))]}"
+	menu_select "Which service?" "${items[@]}" || return 1
+	((MENU_SEL >= 0)) || return 1
+	printf '%s' "${UNITS[MENU_SEL]}"
 }
 
 service_action() { # service_action UNIT ACTION
@@ -676,27 +925,28 @@ validate_unit() {
 }
 
 service_menu() {
-	heading "Service management"
+	heading "Services"
 	service_status
-	local u
-	if ! u="$(choose_unit)"; then
-		return 0
-	fi
 	say ""
-	printf '  1. status    2. start    3. stop    4. restart\n'
-	printf '  5. reload    6. logs     7. follow  8. validate\n  0. Back\n\n  Action: '
-	local action
-	read -r action
+	local u action state
+	u="$(choose_unit)" || return 0
+	say ""
+	state="$(unit_state "${u}")"
+	local -a actions=("Status|the unit's current state and recent output" "Restart|stop and start the unit")
+	[[ "${state}" == "active" ]] && actions+=("Stop|stop the unit until it is started or the host reboots")
+	[[ "${state}" != "active" ]] && actions+=("Start|start the unit now")
+	actions+=("Logs|the last 60 journal entries" "Follow logs|stream new entries until Ctrl+C" "Validate|check the unit file and its configuration")
+	menu_select "$(unit_short "${u}")" "${actions[@]}" || return 0
+	((MENU_SEL >= 0)) || return 0
+	action="${actions[MENU_SEL]%%|*}"
 	case "${action}" in
-	1) service_action "${u}" status ;;
-	2) service_action "${u}" start ;;
-	3) service_action "${u}" stop ;;
-	4) service_action "${u}" restart ;;
-	5) service_action "${u}" reload ;;
-	6) service_action "${u}" logs ;;
-	7) service_action "${u}" follow ;;
-	8) service_action "${u}" validate ;;
-	*) return 0 ;;
+	Status) service_action "${u}" status ;;
+	Restart) service_action "${u}" restart ;;
+	Stop) service_action "${u}" stop ;;
+	Start) service_action "${u}" start ;;
+	Logs) service_action "${u}" logs ;;
+	"Follow logs") service_action "${u}" follow ;;
+	Validate) service_action "${u}" validate ;;
 	esac
 }
 
@@ -707,27 +957,33 @@ network_info() {
 		warn "Pishcord-relay is not installed yet"
 		return 0
 	fi
-	printf '  %-24s %s\n' "Mode" "$(info_value MODE)"
-	printf '  %-24s %s\n' "Public host" "$(info_value PUBLIC_HOST)"
-	printf '  %-24s %s\n' "Public IPv4" "$(info_value PUBLIC_IP)"
-	say ""
-	printf '  %-24s %s\n' "HTTPS CONNECT proxy" "$(proxy_url)"
-	printf '  %-24s %s\n' "Network config URL" "$(api_url)"
-	printf '  %-24s %s\n' "Network config port" "$(api_port)"
-	printf '  %-24s %s\n' "API listen address" "$(api_listen_addr)"
 	local turn
+	panel_open "Addresses"
+	panel_kv "Mode" "$(info_value MODE)"
+	panel_kv "Public host" "$(info_value PUBLIC_HOST)"
+	panel_kv "Public IPv4" "$(info_value PUBLIC_IP)"
+	panel_kv "Proxy" "$(proxy_url)"
+	panel_kv "Config URL" "$(api_url)"
+	panel_kv "API port" "$(api_port)"
+	panel_kv "API listen address" "$(api_listen_addr)"
 	turn="$(turn_urls)"
-	printf '  %-24s %s\n' "TURN endpoints" "${turn%%,*}"
-	[[ "${turn}" == *,* ]] && printf '  %-24s %s\n' "" "${turn#*,}"
+	panel_kv "TURN" "${turn%%,*}"
+	[[ "${turn}" == *,* ]] && panel_kv "" "${turn#*,}"
+	panel_close
 	say ""
-	printf '  %-24s %s\n' "Squid config" "${SQUID_CONF}"
-	printf '  %-24s %s\n' "Policy files" "${DOMAINS_FILE}, ${POLICY_FILE}"
-	printf '  %-24s %s\n' "Generated ACLs" "${ALLOW_FILE}"
-	printf '  %-24s %s\n' "TURN config" "${TURNSERVER_CONF}"
-	printf '  %-24s %s\n' "TLS certificate" "${TLS_DIR}/fullchain.pem"
+	panel_open "Files"
+	panel_kv "Squid" "${SQUID_CONF}" 16
+	panel_kv "Policy" "${DOMAINS_FILE}" 16
+	panel_kv "" "${POLICY_FILE}" 16
+	panel_kv "Generated ACLs" "${ALLOW_FILE}" 16
+	panel_kv "coturn" "${TURNSERVER_CONF}" 16
+	panel_kv "Certificate" "${TLS_DIR}/fullchain.pem" 16
+	panel_close
 	say ""
-	printf '  %-24s %s\n' "Policy valid" "$(policy_valid_sentence)"
-	printf '  %-24s %s\n' "Certificate covers host" "$(cert_covers_sentence)"
+	panel_open "Checks"
+	panel_kv "Policy valid" "$(policy_valid_sentence)"
+	panel_kv "Host covered" "$(cert_covers_sentence)"
+	panel_close
 	say ""
 	dim "Document returned to clients:"
 	if curl -fsS --max-time 5 "$(api_url)" 2>/dev/null | head -c 400 | sed 's/^/  /'; then
@@ -735,6 +991,38 @@ network_info() {
 	else
 		warn "the configuration endpoint did not answer (is ${API_UNIT} running?)"
 	fi
+}
+
+# network_clients lists established connections grouped by client address.
+# It deliberately shows no per-client byte counts: the shaper enforces rates per
+# address, and deriving throughput from socket state would be a guess.
+network_clients() {
+	heading "Active connections"
+	if ! have ss; then
+		warn "the ss command (iproute2) is missing; connection counts are unavailable"
+		return 0
+	fi
+	local out n addr
+	out="$( {
+		ss -Htn state established "( sport = :$(url_port PROXY) )" 2>/dev/null | awk '{ print $5 }'
+		ss -Htn state established "( sport = :5349 )" 2>/dev/null | awk '{ print $5 }'
+	} | sed 's/:[0-9]*$//' | sort | uniq -c | sort -rn)"
+	if [[ -z "${out}" ]]; then
+		panel_open "Connections"
+		panel_text "No established connections right now."
+		panel_close
+		return 0
+	fi
+	panel_open "Connections"
+	panel_text "${C_DIM}$(printf '%-40s %s' "CLIENT" "CONNECTIONS")${C_RESET}"
+	panel_rule
+	while read -r n addr; do
+		panel_text "$(printf '%-40s %s' "${addr}" "${n}")"
+	done <<<"${out}"
+	panel_close
+	say ""
+	dim "Proxy TCP $(url_port PROXY) and TURN TLS 5349 only; UDP allocations are not visible this way."
+	dim "Per-client bandwidth is enforced by the shaper; see Limits & performance."
 }
 
 policy_valid_sentence() {
@@ -998,26 +1286,33 @@ policy_apply() {
 cert_status() {
 	heading "TLS certificate"
 	if [[ ! -r "${TLS_DIR}/fullchain.pem" ]]; then
-		warn "no certificate at ${TLS_DIR}/fullchain.pem"
-		dim "Run repair, or re-run the installer to request one."
+		panel_open "Certificate"
+		panel_text "${C_RED}${G_BAD}${C_RESET} no certificate at ${TLS_DIR}/fullchain.pem"
+		panel_close
+		say ""
+		info "Run repair, or re-run the installer to request one."
 		return 0
 	fi
-	local days
+	local days lifetime
 	days="$(cert_days_left || echo "?")"
-	printf '  %-20s %s\n' "Subject" "$(cert_field -subject | sed 's/^subject=//')"
-	printf '  %-20s %s\n' "Issuer" "$(cert_field -issuer | sed 's/^issuer=//')"
-	printf '  %-20s %s\n' "Valid from" "$(cert_field -startdate | cut -d= -f2)"
-	printf '  %-20s %s\n' "Valid until" "$(cert_field -enddate | cut -d= -f2)"
-	printf '  %-20s %s\n' "Days remaining" "${days}"
+	local subject
+	panel_open "Issued certificate"
+	subject="$(cert_field -subject | sed 's/^subject=//')"
+	[[ -n "${subject}" ]] && panel_kv "Subject" "${subject}"
+	panel_kv "Issuer" "$(cert_field -issuer | sed 's/^issuer=//')"
+	panel_kv "Valid from" "$(cert_field -startdate | cut -d= -f2)"
+	panel_kv "Valid until" "$(cert_field -enddate | cut -d= -f2)"
+	panel_kv "Days remaining" "${days}"
 	if lifetime="$(cert_lifetime_seconds)"; then
-		printf '  %-20s %s days %s hours\n' "Lifetime" $((lifetime / 86400)) $(((lifetime % 86400) / 3600))
+		panel_kv "Lifetime" "$((lifetime / 86400)) days $(((lifetime % 86400) / 3600)) hours"
 	fi
-	printf '  %-20s %s\n' "Names" "$(cert_field -ext subjectAltName | tail -n +2 | tr -d ' ')"
+	panel_kv "Names" "$(cert_field -ext subjectAltName | tail -n +2 | tr -d ' ')"
+	panel_close
 	say ""
-	dim "Automatic renewal:"
+	printf '  %sAutomatic renewal%s\n' "${C_BOLD}${C_ACC}" "${C_RESET}"
 	cert_health || true
 	say ""
-	dim "Chain sent to clients:"
+	printf '  %sChain sent to clients%s\n' "${C_BOLD}${C_ACC}" "${C_RESET}"
 	openssl s_client -connect "127.0.0.1:${PROXY_PORT:-443}" -servername "$(info_value PUBLIC_HOST)" -showcerts </dev/null 2>/dev/null |
 		grep -E '^ *[0-9]+ s:' | sed 's/^ */  /' | head -3 || true
 }
@@ -1729,47 +2024,47 @@ limits_menu() {
 	while true; do
 		limits_show
 		say ""
-		printf '  1. Change proxy bandwidth limits\n'
-		printf '  2. Change TURN bandwidth limits\n'
-		printf '  3. Change API request limits\n'
-		printf '  4. Change proxy connection limit\n'
-		printf '  5. Change TURN quotas and capacity\n'
-		printf '  6. Disable all bandwidth limits (0 = unlimited)\n'
-		printf '  7. Apply staged changes\n'
-		printf '  8. Discard staged changes\n'
-		printf '  0. Back\n\n  Select an option: '
-		local choice key
-		read -r choice || return 0
-		case "${choice}" in
-		1)
+		local -a items=(
+			"Proxy bandwidth|download and upload per client IP"
+			"TURN bandwidth|download and upload per client IP"
+			"API request limits|per-client-IP and global token buckets"
+			"Proxy connections|concurrent connections per client IP"
+			"TURN quotas|allocations per credential, in total and per session"
+			"Disable bandwidth limits|stage 0 in all four directions"
+			"Apply staged changes|validate, write, restart and verify"
+			"Discard staged changes|drop the pending copy"
+		)
+		menu_select "Limits and performance" "${items[@]}" || return 0
+		((MENU_SEL >= 0)) || return 0
+		local key
+		case "${MENU_SEL}" in
+		0)
 			limits_stage
 			limits_prompt PROXY_UPLOAD_LIMIT_MBIT 0 100000 || :
 			limits_prompt PROXY_DOWNLOAD_LIMIT_MBIT 0 100000 || :
 			;;
-		2)
+		1)
 			limits_stage
 			limits_prompt TURN_UPLOAD_LIMIT_MBIT 0 100000 || :
 			limits_prompt TURN_DOWNLOAD_LIMIT_MBIT 0 100000 || :
 			;;
-		3) limits_stage && limits_edit_api ;;
-		4) limits_edit_connections ;;
-		5) limits_edit_turn ;;
-		6)
+		2) limits_stage && limits_edit_api ;;
+		3) limits_edit_connections ;;
+		4) limits_edit_turn ;;
+		5)
 			limits_stage
 			for key in PROXY_UPLOAD_LIMIT_MBIT PROXY_DOWNLOAD_LIMIT_MBIT TURN_UPLOAD_LIMIT_MBIT TURN_DOWNLOAD_LIMIT_MBIT; do
 				limits_set_pending "${key}" 0
 			done
 			warn "all four bandwidth limits are staged as 0; choose Apply staged changes to remove the shaping rules"
 			;;
-		7) limits_apply || : ;;
-		8)
+		6) limits_apply || : ;;
+		7)
 			if [[ -d "${LIMITS_PENDING}" ]] && confirm "Discard the staged changes?"; then
 				limits_discard
 				ok "staged changes discarded"
 			fi
 			;;
-		0 | q | Q) return 0 ;;
-		*) warn "invalid option" ;;
 		esac
 		pause
 	done
@@ -1941,9 +2236,11 @@ update_menu() {
 	[[ -n "${arch}" ]] ||
 		die "unsupported architecture '$(uname -m)': releases exist for linux/amd64 and linux/arm64"
 
-	printf '  %-18s %s\n' "Installed" "${current}"
-	printf '  %-18s linux/%s\n' "Architecture" "${arch}"
-	printf '  %-18s %s\n' "Latest release" "${latest:-unavailable}"
+	panel_open "Release"
+	panel_kv "Installed" "${current}"
+	panel_kv "Architecture" "linux/${arch}"
+	panel_kv "Latest" "${latest:-unavailable}"
+	panel_close
 	say ""
 	printf '  Version to install [%s]: ' "${latest:-vX.Y.Z}"
 	read -r requested || die "cancelled"
@@ -2184,63 +2481,68 @@ uninstall_menu() {
 }
 
 # --- Interactive menu -------------------------------------------------------
-# The box is drawn from a width, not from hand-counted spaces, so adding or
-# renaming a menu entry cannot push a border out of line.
-BOX_W=54
-box_rule() { printf '%s' "$(printf '─%.0s' $(seq 1 "${BOX_W}"))"; }
-box_top() { printf '  ╭%s╮\n' "$(box_rule)"; }
-box_sep() { printf '  ├%s┤\n' "$(box_rule)"; }
-box_bottom() { printf '  ╰%s╯\n' "$(box_rule)"; }
-box_line() { printf '  │%-*s│\n' "${BOX_W}" "$1"; }
-box_center() {
-	local text="$1" pad
-	pad=$(((BOX_W - ${#text}) / 2))
-	((pad < 0)) && pad=0
-	printf '  │%*s%s%*s│\n' "${pad}" "" "${text}" "$((BOX_W - pad - ${#text}))" ""
-}
-box_row() { box_line "$(printf '  %-22s%s' "$1" "$2")"; }
-
-banner() {
-	printf '\n%s' "${C_CYAN}${C_BOLD}"
-	box_top
-	box_line ""
-	box_center "Pishcord-relay"
-	box_center "Management"
-	box_line ""
-	printf '  ├%s┤%s\n' "$(box_rule)" "${C_RESET}"
+# The console opens on one compact status line and one menu. Entries are chosen
+# with the arrow keys, j/k, a digit or Enter, and q leaves a menu. Every entry
+# is also a subcommand, so a script never has to drive this screen.
+console_status() {
+	local u name days next
+	if ! installed; then
+		printf '  %s%s Pishcord-relay is not installed%s\n' "${C_YELLOW}" "${G_WARN}" "${C_RESET}"
+		return 0
+	fi
+	printf '  '
+	for u in "${UNITS[@]}"; do
+		name="${u#pishcord-relay-}"
+		printf '%s %s%s%s   ' "$(badge "$(unit_state "${u}")")" "${C_DIM}" "${name%.service}" "${C_RESET}"
+	done
+	printf '\n  '
+	days="$(cert_days_left 2>/dev/null || true)"
+	if [[ "${days}" =~ ^-?[0-9]+$ ]]; then
+		printf '%scertificate%s %s left' "${C_DIM}" "${C_RESET}" "$(day_count "${days}")"
+	else
+		printf '%scertificate%s unavailable' "${C_DIM}" "${C_RESET}"
+	fi
+	if ! renew_timer_problem >/dev/null; then
+		next="$(renew_timer_next_elapse 2>/dev/null || true)"
+		[[ -n "${next}" ]] && printf '   %srenewal check%s %s' "${C_DIM}" "${C_RESET}" "${next}"
+	else
+		printf '   %srenewal timer is not scheduled%s' "${C_RED}" "${C_RESET}"
+	fi
+	printf '\n'
 }
 
 menu() {
+	local -a items=(
+		"Dashboard|relay state, endpoints, certificate and resources"
+		"Services|start, stop, restart, logs and unit checks"
+		"Network|addresses, the API port and the firewall"
+		"Domain policy|destinations the proxy may reach"
+		"Certificates|certificate, deployment and automatic renewal"
+		"Limits & performance|bandwidth, request rate and quotas"
+		"Diagnostics|health checks and the verification suite"
+		"Update|install another release"
+		"Repair|fix permissions, units and the renewal timer"
+		"Uninstall|remove Pishcord-relay"
+		"Exit|leave the console"
+	)
 	while true; do
-		banner
-		box_line ""
-		box_row "1. Dashboard" "6. TLS certificates"
-		box_row "2. Services" "7. Diagnostics"
-		box_row "3. Network" "8. Update"
-		box_row "4. Domain policy" "9. Repair"
-		box_row "5. Firewall" "10. Uninstall"
-		box_line ""
-		box_row "11. Limits & performance" ""
-		box_row "0. Exit" ""
-		box_bottom
 		printf '\n'
-		printf '  Select an option: '
-		local choice
-		read -r choice || exit 0
-		case "${choice}" in
-		1) dashboard ;;
-		2) service_menu ;;
-		3) network_menu ;;
-		4) policy_menu ;;
-		5) firewall_info ;;
-		6) cert_menu ;;
-		7) diagnostics ;;
-		8) update_menu ;;
-		9) repair_menu ;;
-		10) uninstall_menu ;;
-		11) limits_menu ;;
-		0 | q | Q | exit) exit 0 ;;
-		*) warn "invalid option" ;;
+		console_status
+		say ""
+		menu_select "Menu" "${items[@]}" || return 0
+		((MENU_SEL >= 0)) || return 0
+		case "${MENU_SEL}" in
+		0) dashboard ;;
+		1) service_menu ;;
+		2) network_menu ;;
+		3) policy_menu ;;
+		4) cert_menu ;;
+		5) limits_menu ;;
+		6) diagnostics ;;
+		7) update_menu ;;
+		8) repair_menu ;;
+		9) uninstall_menu ;;
+		10) return 0 ;;
 		esac
 		pause
 	done
@@ -2250,30 +2552,38 @@ policy_menu() {
 	heading "Domain policy"
 	policy_show
 	say ""
-	printf '  1. Add a destination\n  2. Remove a destination\n  3. Validate changes\n  4. Apply changes\n  0. Back\n\n  Select an option: '
-	local choice
-	read -r choice
-	case "${choice}" in
-	1) policy_add ;;
-	2) policy_remove ;;
-	3) policy_check ;;
-	4) policy_apply ;;
-	*) return 0 ;;
+	local -a items=(
+		"Add a destination|allow one more host and its ports"
+		"Remove a destination|stop allowing a host"
+		"Validate|check both files and the Squid configuration"
+		"Apply|write the ACLs and reload Squid"
+	)
+	menu_select "Domain policy" "${items[@]}" || return 0
+	((MENU_SEL >= 0)) || return 0
+	case "${MENU_SEL}" in
+	0) policy_add ;;
+	1) policy_remove ;;
+	2) policy_check ;;
+	3) policy_apply ;;
 	esac
 }
 
 cert_menu() {
 	cert_status
 	say ""
-	printf '  1. Renew now\n  2. Show renewal timer\n  0. Back\n\n  Select an option: '
-	local choice
-	read -r choice
-	case "${choice}" in
-	1) cert_renew ;;
-	2)
-		systemctl list-timers --all "${RENEW_TIMER}" --no-pager 2>/dev/null | sed 's/^/  /' || warn "timer not installed"
-		;;
-	*) return 0 ;;
+	local -a items=(
+		"Renew now|request a certificate if one is due"
+		"Re-check renewal|re-read the certificate, timer and deploy state"
+		"Renewal timer|systemd schedule and last result"
+		"Renewal logs|the last 60 journal entries of the renewal service"
+	)
+	menu_select "Certificate actions" "${items[@]}" || return 0
+	((MENU_SEL >= 0)) || return 0
+	case "${MENU_SEL}" in
+	0) cert_renew ;;
+	1) cert_health || true ;;
+	2) systemctl list-timers --all "${RENEW_TIMER}" --no-pager 2>/dev/null | sed 's/^/  /' || warn "timer not installed" ;;
+	3) journalctl -u "${RENEW_SERVICE}" -n 60 --no-pager 2>/dev/null | sed 's/^/  /' || warn "no renewal service in the journal" ;;
 	esac
 }
 
@@ -2533,11 +2843,17 @@ network_change_port() {
 network_menu() {
 	network_info
 	say ""
-	printf '  1. Change the Network Configuration API port\n  0. Back\n\n  Select an option: '
-	local choice
-	read -r choice || return 0
-	case "${choice}" in
+	local -a items=(
+		"Active connections|established connections grouped by client address"
+		"Change the API port|move the configuration endpoint and its firewall rule"
+		"Firewall rules|what is open, and what still needs opening"
+	)
+	menu_select "Network" "${items[@]}" || return 0
+	((MENU_SEL >= 0)) || return 0
+	case "${MENU_SEL}" in
+	0) network_clients ;;
 	1) network_change_port ;;
+	2) firewall_info ;;
 	esac
 }
 
@@ -2548,14 +2864,16 @@ Pishcord-relay management console ${MANAGER_VERSION}
 
 Usage: ${PROGRAM} [command]
 
-  (no command)          Interactive menu
-  dashboard             Status of services, certificate, endpoints and resources
+  (no command)          Interactive menu (arrows or digits; q leaves a menu)
+  dashboard             Services, certificate, endpoints, connections and load
   services status       Unit states for the relay services
   services start|stop|restart|reload UNIT
   services logs UNIT    Recent journal entries (add -f via 'services follow UNIT')
   services validate UNIT
   network               Endpoints, files and the document clients receive
+  network clients       Established connections grouped by client address
   network port          Change the Network Configuration API port
+  firewall              Open ports, and what still needs opening
   policy show           Current destinations with matching and ports
   policy add|remove     Edit the policy files (validated, then optionally applied)
   policy check|apply    Validate, or validate and reload Squid
@@ -2595,8 +2913,9 @@ main() {
 		shift
 		case "${1:-}" in
 		"") network_info ;;
+		clients) network_clients ;;
 		port) network_change_port ;;
-		*) die "usage: ${PROGRAM} network [port]" ;;
+		*) die "usage: ${PROGRAM} network [clients|port]" ;;
 		esac
 		;;
 	policy)
